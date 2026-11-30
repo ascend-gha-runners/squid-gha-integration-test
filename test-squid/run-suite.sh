@@ -882,7 +882,9 @@ ck_gh_latest() {
     curl -sS -D "$RESULTS_DIR/gh-latest-versioned.hdr" -o /dev/null --max-time 60 "$eff" 2>>"$RESULTS_DIR/parity.log"
     cs=$(grep -iE '^(cache-status|x-cache-lookup):' "$RESULTS_DIR/gh-latest-versioned.hdr" 2>/dev/null | tail -1 | tr -d '\r')
     echo "版本化 URL 复查：${cs:-无缓存头}"
-    if echo "$cs" | grep -qiE 'detail=hit|x-cache-lookup:.*hit'; then
+    # squid 7.x 的 Cache-Status 命中形态是 `squid-cache;hit;detail=match`
+    # （client_side_reply.h storeLookupString：match=命中，mismatch=未命中）
+    if echo "$cs" | grep -qiE '; *hit(;|$)|x-cache-lookup:.*hit'; then
         echo "✓ 版本化 URL 命中长缓存"; P_PASS=$((P_PASS+1))
     else
         echo "⚠️ 版本化 URL 未呈现 HIT（${cs:-无缓存头}）——记录，不判失败"
