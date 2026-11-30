@@ -83,6 +83,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | W3 | no_proxy × CA 注入矩阵（排他/union/追加、直连域绕行） | `run-suite.sh --mode cabundle` | test-squid / cabundle、container-cabundle（W3-c） | 默认（`bundle_fix`、`np_strict`） | TLS-FAIL / NO_PROXY-MISS 判红 |
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
+| W6 | github latest 下载是否经 squid 302 → gh-proxy，且版本化 URL 命中长缓存 | `run-suite.sh --mode parity` 的 `ck_gh_latest` | test-squid / parity | 默认 | 302 Location 必须是 gh-proxy 绝对地址（相对路径判红）、跟随链 200 有实体、版本化 URL 二次请求 HIT（无缓存头仅留档）；direct 策略只验原生跳转 |
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
