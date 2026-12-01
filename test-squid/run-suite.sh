@@ -838,6 +838,59 @@ ck_git_rewrite() {
     fi
 }
 
+# 规则3 github releases/latest/download：squid 自产 302 → gh-proxy 绝对地址 →
+# 客户端跟随到版本化 URL，命中 releases/download 长缓存（docs#359 / PR #3029）。
+# 不能改回 rewrite-url：gh-proxy 的 302 Location 是相对路径（/https://github.com/...），
+# 经正向代理的客户端会按原始 host github.com 解析成
+# https://github.com/https://github.com/... → 404（gy-006 实测）。
+GH_LATEST_URL="${GH_LATEST_URL:-https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64}"
+GH_LATEST_PROXY_HOST="${GH_LATEST_PROXY_HOST:-gh-proxy.test.osinfra.cn}"
+ck_gh_latest() {
+    local url="$GH_LATEST_URL" hdr="$RESULTS_DIR/gh-latest.hdr" code loc out eff size cs
+    code=$(curl -sS -D "$hdr" -o /dev/null -w '%{http_code}' --max-time 60 "$url" 2>>"$RESULTS_DIR/parity.log")
+    loc=$(grep -i '^location:' "$hdr" 2>/dev/null | tr -d '\r' | sed 's/^[Ll]ocation: *//')
+    echo "第一跳 GET=$code Location=${loc:-<无>}"
+    if [ "$REWRITE_POLICY" = "direct" ]; then
+        # 海外出口集群不重写：GitHub 原生 302（绝对 Location）→ CDN；功能可用即通过
+        case "$code" in
+            200|302) echo "ℹ️ direct 策略：latest 走 GitHub 原生跳转，跳过 gh-proxy 断言"; P_PASS=$((P_PASS+1)); return 0 ;;
+            *) echo "✗ direct 策略下 latest GET=$code"; P_FAIL=$((P_FAIL+1)); return 1 ;;
+        esac
+    fi
+    case "$loc" in
+        "https://${GH_LATEST_PROXY_HOST}/https://github.com/"*)
+            echo "✓ latest 第一跳 302 → gh-proxy 绝对地址"; P_PASS=$((P_PASS+1)) ;;
+        /https://github.com/*)
+            echo "✗ latest Location 是相对路径（$loc）← 客户端会按 github.com 解析成畸形 URL"; P_FAIL=$((P_FAIL+1)); return 1 ;;
+        *)
+            echo "✗ latest 第一跳不是预期 302（code=$code loc=${loc:-<无>}）"; P_FAIL=$((P_FAIL+1)); return 1 ;;
+    esac
+    # 跟随完整链：最终必须落到 gh-proxy 版本化路径且 200 有实体
+    out=$(curl -sSL --max-time 180 -o "$RESULTS_DIR/gh-latest.bin" -w '%{http_code} %{url_effective}' "$url" 2>>"$RESULTS_DIR/parity.log")
+    code=${out%% *}; eff=${out#* }
+    size=$(wc -c < "$RESULTS_DIR/gh-latest.bin" 2>/dev/null || echo 0)
+    echo "跟随链 GET=$code size=$size 最终=$eff"
+    case "$eff" in
+        "https://${GH_LATEST_PROXY_HOST}/https://github.com/"*/releases/download/*) ;;
+        *) echo "✗ 最终 URL 未落到 gh-proxy 版本化路径"; P_FAIL=$((P_FAIL+1)); return 1 ;;
+    esac
+    if [ "$code" != "200" ] || [ "$size" -le 0 ]; then
+        echo "✗ latest 跟随下载失败（code=$code size=$size）"; P_FAIL=$((P_FAIL+1)); return 1
+    fi
+    P_PASS=$((P_PASS+1))
+    # 版本化 URL 二次请求应命中长缓存（refresh_pattern 10080 100% 525600）
+    curl -sS -D "$RESULTS_DIR/gh-latest-versioned.hdr" -o /dev/null --max-time 60 "$eff" 2>>"$RESULTS_DIR/parity.log"
+    cs=$(grep -iE '^(cache-status|x-cache-lookup):' "$RESULTS_DIR/gh-latest-versioned.hdr" 2>/dev/null | tail -1 | tr -d '\r')
+    echo "版本化 URL 复查：${cs:-无缓存头}"
+    # squid 7.x 的 Cache-Status 命中形态是 `squid-cache;hit;detail=match`
+    # （client_side_reply.h storeLookupString：match=命中，mismatch=未命中）
+    if echo "$cs" | grep -qiE '; *hit(;|$)|x-cache-lookup:.*hit'; then
+        echo "✓ 版本化 URL 命中长缓存"; P_PASS=$((P_PASS+1))
+    else
+        echo "⚠️ 版本化 URL 未呈现 HIT（${cs:-无缓存头}）——记录，不判失败"
+    fi
+}
+
 rewrite-parity() {
     # 策略自探测（R12 范围注记）：CN 出口集群配置镜像重写；HK 等海外出口
     # 集群策略为 origin 直连（不重写）。crates config.json 的 api/v1/crates
@@ -868,6 +921,9 @@ rewrite-parity() {
     ck_get gh-archive https://github.com/mvdan/sh/archive/refs/tags/v3.10.0.tar.gz 200 1f8b08
     ck_get gh-release https://github.com/mvdan/sh/releases/download/v3.10.0/shfmt_v3.10.0_linux_amd64 200 7f454c46
     ck_get gh-raw https://raw.githubusercontent.com/mvdan/sh/master/README.md 200
+
+    echo "--- 规则3 github latest → squid 302 → gh-proxy → 版本化 URL 长缓存（docs#359）---"
+    ck_gh_latest
 
     echo "--- 规则13 git smart-HTTP：剥掉 insteadOf 后真 clone（info/refs + git-upload-pack 双端点）---"
     ck_git_rewrite
