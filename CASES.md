@@ -89,6 +89,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | G1 | git-cdn 是否跟得上上游最新 commit | `repro-gitcdn-latest.sh` | test-gitcdn / gitcdn-latest | `latest=1` 或定时 | 逐仓库 HEAD 可达且未落后 |
 | G2 | gitcode clone 性能（容器层） | `gitcode-clone-bench.sh` | test-gitcode-clone / clone-bench | 默认 | 两次 clone 全绿 + 缓存收益 |
 | G3 | git-cdn 能否为未同步 SHA 回源 | `repro-gitcdn-unsynced-sha.sh` | test-gitcdn / gitcdn-unsynced | 非 schedule 轮次 | 正向取到该 SHA；`not our ref` 判红 |
+| G6 | 上游读 stall 时 git-cdn 是否限时失败（PR #52 / issue #51） | `repro-gitcdn-upstream-stall.sh` | 手动（需 kubeconfig，CI runner 无集群权限） | 默认（`FAST=1` 冒烟） | 静默上游：502 且耗时落在 `(RETRY_MAX+1)×60s+退避` 预算内，日志 `upstream read timeout, retrying` ×3 + `giving up`，上游 accept=4；挂死或提前失败判红 |
 | B1 | 镜像构建外网面（子模块/cmake 包/vllm 大 pack/OBS 资产） | `run-suite.sh --mode imagebuild` | test-squid / imagebuild、container-imagebuild（B1-c） | 默认 | 四路全通；无 302 即判红 |
 | O1 | 单 runner 出网矩阵（每域 squid vs 直连对照） | workflow 内联 `probe` 函数 | probe-domain / probe | `runner`、`repeat`、`only_domains` | 只出证据 TSV，不判红 |
 | O2 | git-cdn 部分克隆的过滤行为 | workflow 内联探针 | probe-gitcdn-filter / probe | 默认 | 只出证据 TSV，不判红 |
