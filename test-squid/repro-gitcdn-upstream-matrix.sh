@@ -94,7 +94,8 @@ run_upstream() {
 
   # ① info/refs
   local code
-  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
+  # 必须带 git UA：git-cdn 会把非 git 的浏览器请求 308 回上游（redirect_browsers）
+  code=$(curl -sS -A 'git/2.43.0' -o /dev/null -w '%{http_code}' --max-time 20 \
     "${base}${repo}.git/info/refs?service=git-upload-pack" 2>/dev/null) || code="000"
   if [ "$code" = "200" ]; then
     row "$id" "$up" info_refs PASS 0 "GET=${code}"
