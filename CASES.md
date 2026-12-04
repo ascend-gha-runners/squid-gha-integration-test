@@ -216,7 +216,7 @@ gy-006 的 squid 启用 `url_rewrite_program`：客户端零镜像配置，官�
 | go-json-query / go-json-cn / go-tarball-cn / go-dl-page | 规则5b：`?mode=json` 保留完整 query / 中国镜像入口自我改写规避 / 第二入口 `golang.google.cn/dl/go*` / `/dl/` 下载页边界守卫 | 真 JSON 可解析（`json.load`，2026-09-20 JSONDecodeError 事故形态）/ 真 JSON / gzip `/dl/` 不得命中 `/dl/go*`（200 + HTML） |
 | ubuntu-release / ports-release | 规则6：apt host 交换 | `Origin: Ubuntu` |
 | npm-doc / npm-tgz | 规则7：registry.npmmirror host 交换 | `"versions"` / gzip |
-| crates-index / crates-config / crates-static | 规则8：rsproxy sparse index | `"vers"` / `api/v1/crates` 模板漂移守卫（R15，**策略自适应**：rewrite 正向 / direct 反向）/ gzip |
+| crates-index / crates-config / crates-static / crates-static-dl | 规则8：rsproxy sparse index | `"vers"` / `api/v1/crates` 模板漂移守卫（R15，**策略自适应**：rewrite 正向 / direct 反向）/ gzip / 官方 dl 模板 `/crates/<crate>/<version>/download` gzip（2026-12-04 事故回归位） |
 | conda-cloud / conda-pkgs / miniconda | 规则9：nju `/cloud/` 前缀重映射 | HEAD 200（repodata 百 MB 级只探头） |
 | conda-zst（`<subdir>/repodata.json.zst`，按本机 arch 取 linux-64 / linux-aarch64） | 规则9 落地断言（2026-11-13 verl PR #8007 / job 131758907076 事故：conda 26.x `repodata_use_zst=True` 真拉 60MB zstd 索引，经 squid 卡 8 分 19 秒后读超时 → create 失败） | Range 64KB 真下载：120s 内必须完成（否则判红，复现事故）+ zstd 魔数 `28b52ffd` + 落点 rewrite 策略必须 `server: nginx`（nju）、direct 策略不得是 nginx |
 | openeuler-repomd | 规则10：yum host 交换 | `<repomd` |
