@@ -960,6 +960,10 @@ rewrite-parity() {
         ck_get crates-config-guard https://index.crates.io/config.json 200 '' 'api/v1/crates'
     fi
     ck_get crates-static https://static.crates.io/crates/serde/serde-1.0.210.crate 200 1f8b08
+    # 规则8 补充：sparse index 官方 dl 模板形态 /crates/<crate>/<version>/download
+    # （2026-12-04 gy-002 torchft-ascend 事故：helper 把末段 download 误当 crate 名，
+    #  解析成 crate=download/version=download → 上游 404 NoSuchKey）
+    ck_get crates-static-dl https://static.crates.io/crates/serde/1.0.210/download 200 1f8b08
 
     echo "--- 规则9 conda → nju（/cloud/ 前缀重映射 + pkgs|miniconda）---"
     ck_head conda-cloud https://conda.anaconda.org/conda-forge/linux-64/repodata.json 200
