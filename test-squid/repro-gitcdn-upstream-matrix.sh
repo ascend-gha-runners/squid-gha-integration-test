@@ -123,6 +123,22 @@ run_upstream() {
     return
   fi
 
+  # ④ PR ref 命名空间取证（GitHub/Gitee=refs/pull/*，GitLab 系=refs/merge-requests/*）
+  #    只留档、不判红：仓库没有 PR ref 时两者都是 0，说明不了命名空间。
+  local ls pull nmerge
+  if ls=$(timeout "$CLONE_TIMEOUT" git ls-remote --refs "${base}${repo}.git" \
+      2>"${RESULTS_DIR}/${up}-lsremote.log"); then
+    pull=$(printf '%s\n' "$ls" | grep -c 'refs/pull/' || true)
+    nmerge=$(printf '%s\n' "$ls" | grep -c 'refs/merge-requests/' || true)
+    if [ "$pull" -gt 0 ] || [ "$nmerge" -gt 0 ]; then
+      row "$id" "$up" ref_namespaces PASS 0 "pull=${pull} merge_requests=${nmerge}"
+    else
+      row "$id" "$up" ref_namespaces SKIP 0 "无 PR ref，命名空间未取证"
+    fi
+  else
+    row "$id" "$up" ref_namespaces SKIP 0 "ls-remote 失败（见 ${up}-lsremote.log）"
+  fi
+
   # ③ 再来一次（热路径；服务端应命中缓存）
   rm -rf "$dir"
   start=$(date +%s)
