@@ -1404,6 +1404,12 @@ ab_verdict() {   # ab_verdict <host> <s_ok> <s_p50> <d_ok> <d_p50>
 # gh-proxy 健康度：A/B 对照（诊断实测 test 实例 p50 3.2s 已不健康；
 # 同时保留 5s 绝对预算——直连也慢说明是 host 本身的问题，不是 squid 的）
 GHPROXY_URL="${GHPROXY_URL:-https://gh-proxy.test.osinfra.cn}"
+# gh-proxy 自身栈验证（O3）：直连目标（--noproxy '*'），默认同 GHPROXY_URL；
+# 在 hk-001 上可指向集群内 Service：http://server-service.gh-proxy.svc.cluster.local
+GHPROXY_STACK_URL="${GHPROXY_STACK_URL:-}"
+GHPROXY_BURST="${GHPROXY_BURST:-64}"
+# 1=突发里出现 502/504 即判红（容量验证用）；0=只记录不判结论
+GHPROXY_STRICT="${GHPROXY_STRICT:-0}"
 ghproxy-health() {
     # URL 形态对齐 CANN gitconfig insteadOf：<host>/https://github.com/...
     local url="$GHPROXY_URL/https://raw.githubusercontent.com/octocat/Hello-World/master/README"
@@ -1421,6 +1427,54 @@ ghproxy-health() {
     awk -v t="$s_p50" 'BEGIN{exit !(t<=5.0)}' || {
         echo "❌ gh-proxy p50=${s_p50}s 超绝对预算 5s——host 本身不健康: $GHPROXY_URL（R17：test 实例形态）"; fail=1
     }
+    return $fail
+}
+
+# gh-proxy 自身栈验证（O3，runner 层 only，opt-in）
+# 与 ghproxy-health 的分工：那个测「经 squid 到 gh-proxy 的通道健康」（A/B、p50）；
+# 这里绕开 squid（--noproxy '*'）直连 gh-proxy，验证 Pod 内 nginx+uWSGI 的行为，
+# 即 2026-12-07 本地实测复现的三类现象：首页、raw 透传、上游 404 被 502 吞、
+# listen 队列满时的突发 502。默认目标 GHPROXY_STACK_URL，回落到 GHPROXY_URL。
+ghproxy-stack() {
+    local base="${GHPROXY_STACK_URL:-$GHPROXY_URL}"
+    local burst="$GHPROXY_BURST"
+    local fail=0 code body
+    local raw="$base/https://raw.githubusercontent.com/octocat/Hello-World/master/README"
+
+    # O3a 首页
+    code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 15 "$base/")
+    printf 'gh-proxy-home\t%s\t%s\n' "$code" "$base/" >> "$PROBES"
+    [ "$code" = "200" ] || { echo "❌ O3a 首页 $base/ 返回 $code"; fail=1; }
+
+    # O3b raw 透传：状态 200 且内容非空
+    body=$(curl -s --noproxy '*' --max-time 30 "$raw")
+    code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 30 "$raw")
+    printf 'gh-proxy-raw\t%s\t%s\n' "$code" "$raw" >> "$PROBES"
+    { [ "$code" = "200" ] && [ -n "$body" ]; } || { echo "❌ O3b raw 透传 code=$code body=${#body}B"; fail=1; }
+
+    # O3c 上游 404 必须原样透传。502 说明响应头被 uwsgi_buffer_size 截断
+    # （#2478：GitHub 404/403 会下发 4.6KB Set-Cookie）
+    local missing="$base/https://raw.githubusercontent.com/octocat/Hello-World/master/no-such-file-$RANDOM"
+    code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 30 "$missing")
+    printf 'gh-proxy-404\t%s\t%s\n' "$code" "$missing" >> "$PROBES"
+    [ "$code" = "404" ] || { echo "❌ O3c 上游 404 应透传 404，实际 $code（502=响应头缓冲不足，见 #2478）"; fail=1; }
+
+    # O3d 突发并发：同一小对象 N 并发（N 默认 64 > 32 worker，能压到 accept 队列）
+    local tmp="$RESULTS_DIR/ghproxy-burst.codes"
+    seq 1 "$burst" | xargs -P "$burst" -I{} curl -s --noproxy '*' -o /dev/null \
+        -w '%{http_code}\n' --max-time 30 "$raw" > "$tmp" 2>/dev/null
+    local total ok bad502 badother
+    total=$(wc -l < "$tmp")
+    ok=$(grep -c '^200$' "$tmp" || true)
+    bad502=$(grep -cE '^(502|504)$' "$tmp" || true)
+    badother=$(( total - ok - bad502 ))
+    printf 'gh-proxy-burst\ttotal=%s\tok=%s\t502_504=%s\tother=%s\n' \
+        "$total" "$ok" "$bad502" "$badother" >> "$RESULTS_DIR/upstream-probes.tsv"
+    if [ "$bad502" -gt 0 ]; then
+        echo "⚠️ O3d 突发 ${burst} 并发：502/504=$bad502（502=listen 队列满，504=worker 超时）"
+        [ "$GHPROXY_STRICT" = "1" ] && fail=1
+    fi
+    [ "$badother" -gt 0 ] && echo "⚠️ O3d 其他非 200：$badother 条（$(sort "$tmp" | uniq -c | tr '\n' ' ')）"
     return $fail
 }
 
@@ -2044,6 +2098,10 @@ elif [ "$MODE" = "upstream" ]; then
     run_timed meta-trace        "$LAYER" meta-trace
     run_timed ghproxy-health    "$LAYER" ghproxy-health
     run_timed slow-upstream     "$LAYER" slow-upstream
+elif [ "$MODE" = "ghproxy" ]; then
+    # O3：gh-proxy 自身栈验证（绕开 squid 直连），容量变更后的回归入口
+    run_timed env-snapshot      "$LAYER" env-snapshot
+    run_timed ghproxy-stack     "$LAYER" ghproxy-stack
 elif [ "$MODE" = "imagebuild" ]; then
     # 镜像构建外网流量面复刻（runner/容器两层；vllm-ascend Image Build and Push 的
     # gitcode.com + GIT_PROXY github 通道——cache-service 集群内直连不测）
@@ -2146,7 +2204,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | ghproxy | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
     exit 2
 fi
 
