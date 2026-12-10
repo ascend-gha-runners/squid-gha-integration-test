@@ -57,6 +57,10 @@ PT_CPU="https://download.pytorch.org/whl/cpu/"
 PT_FAMILY=" torch torchvision torchaudio torchcodec triton triton-ascend "
 VLLM_SHA="${VLLM_SHA:-65ada0c40e18d1100deee9c3deb351326a309e82}"
 VLLM_ASCEND_SHA="${VLLM_ASCEND_SHA:-530e913bb810108526ec37fd2e5732e36d0d8c24}"
+# 真实作业在 310P runner 上用 npu-smi 自动判定芯片类型；本用例跑在无 NPU 的 CPU
+# runner 上，npu-smi 不存在，vllm-ascend 的 setup.py 会直接报错，因此按 310P 显式给
+# （Atlas 300I Duo = ascend310p1）。
+SOC_VERSION="${SOC_VERSION:-ascend310p1}"
 
 PX="${PX:-${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}}"
 [ -z "$PX" ] && {
@@ -74,6 +78,7 @@ rec work "$WORK"
 rec vllm_sha "$VLLM_SHA"
 rec vllm_ascend_sha "$VLLM_ASCEND_SHA"
 rec arch "$(uname -m)"
+rec soc_version "$SOC_VERSION"
 
 PY="$(command -v python3 || command -v python)"
 rec python "$("$PY" -V 2>&1) ($PY)"
@@ -174,14 +179,15 @@ run_config() {
     run_step 4 requirements-dev        "$WORK/vllm-ascend" uv  ""                          -r requirements-dev.txt
     run_step 5 mooncake                "$WORK/vllm-ascend" uv  ""                          'mooncake-transfer-engine-npu===0.3.14.post1'
     run_step 6 triton-ascend           "$WORK/vllm-ascend" uv  ""                          --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
-    run_step 7 vllm-ascend-build       "$WORK/vllm-ascend" uv  "COMPILE_CUSTOM_KERNELS=0"   -e .
+    run_step 7 vllm-ascend-build       "$WORK/vllm-ascend" uv  "COMPILE_CUSTOM_KERNELS=0 SOC_VERSION=$SOC_VERSION" -e .
     run_step 8 pip-uninstall-tritons   "$WORK/vllm-ascend" pip ""                          uninstall -y triton-ascend triton
 
     uv pip freeze --no-cache --python "$venv/bin/python" 2>/dev/null | sort >"$RESULTS/$name.freeze"
     rec "${name}_packages" "$(wc -l < "$RESULTS/$name.freeze")"
     "$venv/bin/python" -c 'import torch, torchvision, torchaudio; print(torch.__version__, torchvision.__version__, torchaudio.__version__, torch.version.cuda)' \
         >"$RESULTS/$name.import.txt" 2>&1
-    rec "${name}_import" "$(tr '\n' ' ' < "$RESULTS/$name.import.txt" | cut -c1-200)"
+    rec "${name}_import_rc" "$?"
+    rec "${name}_import" "$(tail -2 "$RESULTS/$name.import.txt" | tr '\n' ' ' | cut -c1-200)"
     lookups "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
     rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")"
     rm -rf "$venv"
@@ -238,19 +244,19 @@ else
     fail_line "③ B 的 torch 系列不是 +cpu 版本（$(for p in torch torchvision torchaudio; do printf '%s==%s ' "$p" "$(ver "$p")"; done)）"
 fi
 
-# ④ import
+# ④ import（A 也 import 不了时属环境问题，只记录）
+rc_a="$(awk -F'\t' '$1=="A_import_rc"{print $2}' "$TSV")"
+rc_b="$(awk -F'\t' '$1=="B_import_rc"{print $2}' "$TSV")"
 imp="$(tr '\n' ' ' < "$RESULTS/B.import.txt" 2>/dev/null)"
-imp_a="$(tr '\n' ' ' < "$RESULTS/A.import.txt" 2>/dev/null)"
-case "$imp" in
-    *" None") pass_line "④ B 能 import torch 系列，torch.version.cuda 为空（$imp）" ;;
-    *)
-        if [ "${imp_a#* None}" != "$imp_a" ]; then
-            echo "⚠️ A、B 的 venv 都 import 不了 torch——与索引配置无关的环境问题，④ 不判定（$imp）"
-        else
-            fail_line "④ B 的 venv import 失败而 A 正常（$imp）"
-        fi
-        ;;
-esac
+if [ "${rc_b:-1}" = 0 ] && grep -q ' None' "$RESULTS/B.import.txt" 2>/dev/null; then
+    pass_line "④ B 能 import torch 系列，torch.version.cuda 为空（$imp）"
+elif [ "${rc_b:-1}" = 0 ]; then
+    fail_line "④ B 能 import 但 torch.version.cuda 不是空（$imp）"
+elif [ "${rc_a:-1}" != 0 ]; then
+    echo "⚠️ A、B 的 venv 都 import 不了 torch（A rc=$rc_a、B rc=$rc_b）——与索引配置无关的环境问题，④ 不判定"
+else
+    fail_line "④ B 的 venv import 失败而 A 正常（rc B=$rc_b）"
+fi
 
 # ⑤ PyTorch 索引查询
 n_a=$(wc -l < "$RESULTS/A.pytorch-lookups")
