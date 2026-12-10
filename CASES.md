@@ -93,6 +93,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | B1 | 镜像构建外网面（子模块/cmake 包/vllm 大 pack/OBS 资产） | `run-suite.sh --mode imagebuild` | test-squid / imagebuild、container-imagebuild（B1-c） | 默认 | 四路全通；无 302 即判红 |
 | O1 | 单 runner 出网矩阵（每域 squid vs 直连对照） | workflow 内联 `probe` 函数 | probe-domain / probe | `runner`、`repeat`、`only_domains` | 只出证据 TSV，不判红 |
 | O2 | git-cdn 部分克隆的过滤行为 | workflow 内联探针 | probe-gitcdn-filter / probe | 默认 | 只出证据 TSV，不判红 |
+| O3 | gh-proxy 自身栈（首页/raw 透传/上游 404/突发 502） | `run-suite.sh --mode ghproxy` | test-squid / gh-proxy | `gh_proxy_url`、`gh_proxy_burst`、`gh_proxy_strict` | 404 必须原样透传（502 判红）；strict=1 时突发 502/504 判红 |
 
 ## 场景矩阵（run-suite.sh 阶段 ↔ 元规则）
 
@@ -294,6 +295,49 @@ GitHub Actions 构件通道（出口固有抖动，代理侧不可修）；gh-pr
 
 runner 层 only 的原因：gh-proxy 是 runner 环境关心的事，与执行层
 （容器 CA/工具链）无关。
+
+### gh-proxy 组（自身栈验证，runner 层 only，opt-in，2026-12-07 新增）
+
+与 upstream 组的 `ghproxy-health` 分工不同：那个测「经 squid 到 gh-proxy 的**通道**健康」
+（A/B 对照、p50 ≤5s）；本组 `--noproxy '*'` 绕开 squid **直连** gh-proxy，测 Pod 内
+nginx + uWSGI 自身的行为，用于容量/配置变更后的回归。
+
+背景是 2026-12-07 的本地实测（真实 nginx 1.26.3 + uWSGI 2.0.31，配置同
+`manifests/gh-proxy/nginx.conf`）：
+
+- `uwsgi_buffer_size 4k` 时，4673 字节响应头 → nginx 返回 502 并吞掉上游 404
+  （#2478 的现场，64k 时正常）；
+- `listen` 队列满时 nginx 每个被拒连接记一条
+  `connect() ... failed (11: Resource temporarily unavailable)`，而 uWSGI stats 的
+  `listen_queue_errors` **恒为 0**，不能作为判据；
+- 1 worker、5s 请求、150 并发时：`listen=100` 拒 48、`listen=10` 拒 138，
+  排队数 = `listen + 2`。
+
+| 阶段 | 场景 | 判定 |
+|---|---|---|
+| `ghproxy-stack` O3a | 首页 `/` | 200 |
+| O3b | raw 透传（octocat README） | 200 且 body 非空 |
+| O3c | 上游不存在的文件 | **必须 404**；502 说明响应头缓冲不足（#2478 回归） |
+| O3d | 同一小对象 N 并发（`GHPROXY_BURST`，默认 64 > 32 worker） | 记录 200/502/504 分布；`GHPROXY_STRICT=1` 时 502/504 判红。注意小对象耗时毫秒级，压不满 accept 队列，只能验证可用性与分布；要复现排队型 502 需大 pack 或慢上游 |
+
+触发示例（hk-001 runner，直连集群内 Service，不经过 WAF/ELB）：
+
+```bash
+gh workflow run test-squid.yaml \
+  --repo ascend-gha-runners/squid-gha-integration-test --ref main \
+  -f runner='["linux-amd64-cpu-2-hk001"]' \
+  -f only=ghproxy-hk001
+```
+
+`only` 后缀决定目标（`workflow_dispatch` 的 input 上限是 25，本 workflow 已占满，
+因此不再新增输入）：
+
+| only | 目标 | strict |
+|---|---|---|
+| `ghproxy` | `GHPROXY_URL`（默认 `https://gh-proxy.test.osinfra.cn`，经 ELB/WAF） | 0（只记录） |
+| `ghproxy-hk001` | `http://server-service.gh-proxy.svc.cluster.local`（集群内直连 Pod） | 1（突发 502/504 判红） |
+
+经 ELB/WAF 时若返回 418，属网络策略而非服务故障，先确认出口白名单。
 
 ### imagebuild 组（镜像构建网络模拟，R18，runner + 容器两层）
 
