@@ -87,6 +87,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
+| T4 | vllm-ascend CI 的 uv 索引配置换成 `UV_TORCH_BACKEND=cpu` 后，装到的包是否一致、是否少查 PyTorch 索引 | `run-suite.sh --mode uv-torch-index --container` | test-squid / uv-torch-index | `only=t4` | A/B 两次安装的 freeze 一致；torch 系列为 +cpu；新配置对 PyTorch 索引只剩生态包查询 |
 | G1 | git-cdn 是否跟得上上游最新 commit | `repro-gitcdn-latest.sh` | test-gitcdn / gitcdn-latest | `latest=1` 或定时 | 逐仓库 HEAD 可达且未落后 |
 | G2 | gitcode clone 性能（容器层） | `gitcode-clone-bench.sh` | test-gitcode-clone / clone-bench | 默认 | 两次 clone 全绿 + 缓存收益 |
 | G3 | git-cdn 能否为未同步 SHA 回源 | `repro-gitcdn-unsynced-sha.sh` | test-gitcdn / gitcdn-unsynced | 非 schedule 轮次 | 正向取到该 SHA；`not our ref` 判红 |
@@ -487,6 +488,41 @@ RESULTS=/tmp/pip-metadata bash test-squid/repro-pip-metadata.sh pip
 ```bash
 RESULTS=/tmp/apt-byhash bash test-squid/repro-apt-byhash.sh byhash
 RESULTS=/tmp/apt-byhash bash test-squid/repro-apt-byhash.sh mutable
+```
+
+### uv-torch-index 组（uv 安装 PyTorch 索引 A/B，容器层 opt-in）
+
+背景（[squid-gha-integration-test#45](https://github.com/ascend-gha-runners/squid-gha-integration-test/issues/45)、
+[vllm-ascend#25415](https://github.com/vllm-project/vllm-ascend/pull/25415)）：vllm-ascend 的
+uv 安装步骤把 `download.pytorch.org/whl/cpu/` 放进 `UV_EXTRA_INDEX_URL`。uv 对每个
+依赖都到每个索引查一次，而该索引只承载 torch 系列，其余包一律回 403：解析 vllm 的
+CPU 依赖发 149 次查询、vllm-ascend `requirements-dev.txt` 发 225 次。每次查询是一个
+独立的跨境请求，gy-003 的 310P 日测多次在安装步骤超时。新配置把该索引移出
+`UV_EXTRA_INDEX_URL`，改用 `UV_TORCH_BACKEND=cpu`（uv pip 接口的开关，只对 PyTorch
+生态包使用 PyTorch CPU 索引）。本组用真实安装确认「装到的包不变」。
+
+触发（仅 workflow_dispatch；默认 runner 为 amd64，换 aarch64 用已注入 squid 的
+aarch64 runner 标签）：
+
+```bash
+gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
+  --ref main -f only=t4
+gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
+  --ref main -f only=t4 -f 'runner=["linux-aarch64-a2-1-gy006"]'
+```
+
+| 阶段 | 场景 | 判定 |
+|---|---|---|
+| `uv-torch-index-ab` | 同一份依赖清单（`torch==2.13.0`、`torchvision==0.28.0`、`torchaudio==2.11.0`，即 vllm-ascend `requirements.txt` 的固定版本，另加 20 个普通依赖）在 CANN 容器里用两套 uv 配置各装进一个独立 venv，关闭 uv 缓存。A 为现行配置（`UV_EXTRA_INDEX_URL` 含 PyTorch 索引 + `unsafe-best-match`），B 为新配置（不含 PyTorch 索引 + `UV_TORCH_BACKEND=cpu`）。两次安装都经 runner 注入的 squid | ① 两次安装 rc=0；② A、B 的 `uv pip freeze` 逐行一致；③ B 的 torch / torchvision / torchaudio 都是 `+cpu` 版本；④ B 的 venv 能 import torch，且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询（取自 `uv pip install -v` 日志）只剩 torch / torchvision / torchaudio / torchcodec / triton。任一不满足 = **FAIL**；无代理、装不上 uv = SKIP。⑤ 以 A 的查询数自检统计方法：A 没查出明显更多的包时 ⑤ 不判定，不给绿 |
+
+说明：本组与 squid 配置无关，守的是客户端侧的索引配置；放在本套件是因为它必须经
+真实 squid 出网，并且查询数只能在真实安装里量。耗时 A、B 只留档：B 在 A 之后安装，
+torch wheel 可能已被 squid 缓存，耗时差不能当作配置收益。
+
+本地冒烟（无代理时直接 SKIP，只验脚本逻辑）：
+
+```bash
+RESULTS=/tmp/uv-torch-index bash test-squid/repro-uv-torch-index.sh
 ```
 
 ## 结论口径
