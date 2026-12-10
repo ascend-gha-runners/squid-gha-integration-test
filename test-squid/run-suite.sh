@@ -1459,6 +1459,18 @@ ghproxy-stack() {
     printf 'gh-proxy-404\t%s\t%s\n' "$code" "$missing" >> "$PROBES"
     [ "$code" = "404" ] || { echo "❌ O3c 上游 404 应透传 404，实际 $code（502=响应头缓冲不足，见 #2478）"; fail=1; }
 
+    # O3c-② git 智能 HTTP 对不存在的仓库返回 401（防枚举），代理不许改写成 404
+    local notfound="$base/https://github.com/definitely-not-a-real-org-xyz/definitely-not-a-repo/info/refs?service=git-upload-pack"
+    code=$(curl -s --noproxy '*' -o "$RESULTS_DIR/ghproxy-401.body" -w '%{http_code}' --max-time 30 "$notfound")
+    printf 'gh-proxy-info-refs-401\t%s\t%s\n' "$code" "$notfound" >> "$PROBES"
+    if [ "$code" != "401" ]; then
+        echo "❌ O3c-② info/refs 对不存在的仓库应透传 401，实际 $code（改成 404 说明代理在猜测状态码）"
+        fail=1
+    elif ! grep -qi "repository not found" "$RESULTS_DIR/ghproxy-401.body"; then
+        echo "❌ O3c-② 401 body 不是 GitHub 的 Repository not found，疑似被代理改写"
+        fail=1
+    fi
+
     # O3d 突发并发：同一小对象 N 并发（N 默认 64 > 32 worker，能压到 accept 队列）
     local tmp="$RESULTS_DIR/ghproxy-burst.codes"
     seq 1 "$burst" | xargs -P "$burst" -I{} curl -s --noproxy '*' -o /dev/null \
