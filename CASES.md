@@ -88,6 +88,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
 | T4 | vllm-ascend CI 的 uv 索引配置换成 `UV_TORCH_BACKEND=cpu` 后，装到的包是否一致、是否少查 PyTorch 索引 | `run-suite.sh --mode uv-torch-index --container` | test-squid / uv-torch-index | `only=t4` | A/B 两次安装的 freeze 一致；torch 系列为 +cpu；新配置对 PyTorch 索引只剩生态包查询 |
+| T5 | 同 T4，但重放 vllm-ascend 310P 作业的完整安装序列（含 vllm 源码安装与 vllm-ascend 构建） | `run-suite.sh --mode uv-torch-index-full --container` | test-squid / uv-torch-index-full | `only=t5` | 每一步退出码一致；两次 freeze 逐行一致；torch 系列为 +cpu；新配置对 PyTorch 索引只剩生态包查询 |
 | G1 | git-cdn 是否跟得上上游最新 commit | `repro-gitcdn-latest.sh` | test-gitcdn / gitcdn-latest | `latest=1` 或定时 | 逐仓库 HEAD 可达且未落后 |
 | G2 | gitcode clone 性能（容器层） | `gitcode-clone-bench.sh` | test-gitcode-clone / clone-bench | 默认 | 两次 clone 全绿 + 缓存收益 |
 | G3 | git-cdn 能否为未同步 SHA 回源 | `repro-gitcdn-unsynced-sha.sh` | test-gitcdn / gitcdn-unsynced | 非 schedule 轮次 | 正向取到该 SHA；`not our ref` 判红 |
@@ -523,6 +524,45 @@ torch wheel 可能已被 squid 缓存，耗时差不能当作配置收益。
 
 ```bash
 RESULTS=/tmp/uv-torch-index bash test-squid/repro-uv-torch-index.sh
+```
+
+### uv-torch-index-full 组（重放 vllm-ascend 310P 安装序列，容器层 opt-in）
+
+背景同 T4。T4 用一份 23 项的简化清单验证「装到的包不变」；本组重放 310P 作业真实
+的安装序列，确认换配置后整条链路的每一步都成立。序列取自 `_selected_tests.yaml`
+（`npu_type=310p`）与成功作业 146600498076 的日志：
+
+```
+cd vllm        && VLLM_TARGET_DEVICE=empty uv pip install .
+cd vllm        && pip uninstall -y triton
+cd vllm-ascend && pip install uc-manager
+cd vllm-ascend && uv pip install -r requirements-dev.txt
+cd vllm-ascend && uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
+cd vllm-ascend && uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+cd vllm-ascend && COMPILE_CUSTOM_KERNELS=0 uv pip install -e .
+cd vllm-ascend && pip uninstall -y triton-ascend triton
+```
+
+触发（仅 workflow_dispatch）：
+
+```bash
+gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
+  --ref main -f only=t5
+```
+
+| 阶段 | 场景 | 判定 |
+|---|---|---|
+| `uv-torch-index-full-ab` | 克隆 vllm（`VLLM_SHA`，默认事故 run 的 `65ada0c`）与 vllm-ascend（`VLLM_ASCEND_SHA`，默认 `530e913b`），在 CANN 容器里用现行配置（A）与新配置（B）各跑一遍上面的序列，各装进一个独立 venv，A 跑完即删 venv。两次都经 runner 注入的 squid | ① 每一步在 A、B 下的退出码一致；② A、B 的 `uv pip freeze` 逐行一致且非空；③ B 的 torch / torchvision / torchaudio 为 `+cpu`；④ B 的 venv 能 import torch 且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询只剩 PyTorch 生态包且明显少于 A。任一不满足 = **FAIL**；无代理、装不上 uv、克隆失败 = SKIP。某一步在 A、B 下都失败时只记录（与索引配置无关的环境问题），不单独判红 |
+
+与真实作业的偏离（都不改变索引选择）：装进独立 venv 而非系统 Python；不拉
+vllm-ascend 子模块（内核不编译）；走 csrc 缓存命中的分支（成功作业走的也是这一支，
+无 NPU 的 runner 只能走这一支）；uv 命令加 `-v` 以统计查询；`TMPDIR` 指向 work 卷。
+B 在 A 之后安装，wheel 可能已被 squid 缓存，耗时差只留档、不作判据。
+
+本地冒烟（无代理时直接 SKIP）：
+
+```bash
+RESULTS=/tmp/uv-torch-index-full bash test-squid/repro-uv-torch-index-full.sh
 ```
 
 ## 结论口径

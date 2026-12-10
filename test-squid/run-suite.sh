@@ -22,6 +22,8 @@
 #       uv-torch-index —— vllm-ascend CI 的 uv 索引配置 A/B：PyTorch 索引移出
 #                      UV_EXTRA_INDEX_URL、改用 UV_TORCH_BACKEND=cpu 后，真实安装
 #                      结果是否一致且少查 PyTorch 索引（T4，repro-uv-torch-index.sh）
+#       uv-torch-index-full —— 重放 vllm-ascend 310P 作业的完整安装序列，两套配置
+#                      各跑一遍（T5，repro-uv-torch-index-full.sh；容器层）
 #
 # 用法：
 #   bash test-squid/run-suite.sh --mode function
@@ -2208,6 +2210,15 @@ elif [ "$MODE" = "uv-torch-index" ]; then
     run_timed meta-trace        "$LAYER" meta-trace
     [ "$LAYER" = "container" ] && run_timed ca-trust "$LAYER" ca-trust
     run_timed uv-torch-index-ab "$LAYER" env RESULTS="$RESULTS_DIR/uv-torch-index" bash "$SCRIPT_DIR/repro-uv-torch-index.sh"
+elif [ "$MODE" = "uv-torch-index-full" ]; then
+    # T5：重放 vllm-ascend 310P 作业的安装序列（vllm 源码安装 → requirements-dev
+    # → mooncake → triton-ascend → vllm-ascend 构建 → 卸载 triton），现行配置与
+    # UV_TORCH_BACKEND=cpu 各跑一遍，比较装到的包与对 PyTorch 索引的查询
+    # （test-squid/repro-uv-torch-index-full.sh；容器层，无 NPU）
+    run_timed env-snapshot            "$LAYER" env-snapshot
+    run_timed meta-trace              "$LAYER" meta-trace
+    [ "$LAYER" = "container" ] && run_timed ca-trust "$LAYER" ca-trust
+    run_timed uv-torch-index-full-ab  "$LAYER" env RESULTS="$RESULTS_DIR/uv-torch-index-full" bash "$SCRIPT_DIR/repro-uv-torch-index-full.sh"
 elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # gy-006 专属：runner gitconfig 的 insteadOf 把 github.com 改写到集群内 git-cdn
     # （.svc.cluster.local 在 NO_PROXY 内，流量不经 squid）。缺陷：客户端带 Basic
@@ -2219,7 +2230,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | uv-torch-index）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | uv-torch-index | uv-torch-index-full）" >&2
     exit 2
 fi
 

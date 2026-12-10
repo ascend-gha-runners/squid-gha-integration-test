@@ -179,6 +179,24 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 以及 `A.freeze` / `B.freeze` / `*.pytorch-lookups` / `*.install.log`。判定见
 `CASES.md` 的 T4 一行。
 
+### 8. uv 安装序列重放 A/B（test-squid 的 uv-torch-index-full = T5，opt-in）
+
+opt-in job（`-f only=t5`，容器层，两遍完整安装，40 分钟级）。T4 只装一份 23 项的
+简化清单；本作业重放 vllm-ascend 310P 作业真实的安装序列（脚本
+`test-squid/repro-uv-torch-index-full.sh`，用例编号 T5）：
+
+```bash
+gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
+  --ref main -f only=t5
+```
+
+可用环境变量换提交：`VLLM_SHA`（默认事故 run 的 `65ada0c`）、`VLLM_ASCEND_SHA`
+（默认 `530e913b`）、`UV_TORCH_FULL_WORK`（克隆与 venv 的目录，默认在
+`$GITHUB_WORKSPACE/uv-torch-full`）。结果在 artifact
+`test-squid-uv-torch-index-full` 的 `uv-torch-index-full.tsv`（每一步的退出码与耗时、
+包数、torch 系列版本、对 PyTorch 索引的查询数），以及 `A.freeze` / `B.freeze` /
+`*.pytorch-lookups` / `A.step*.log` / `B.step*.log`。判定见 `CASES.md` 的 T5 一行。
+
 ## 二、前置条件（缺一不可）
 
 1. **runner 注入 squid**：目标 runner set 的 pod 模板必须已注入
@@ -263,6 +281,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `容器层·*（CANN 镜像）` | 功能/并发/vllm/工具链/miss-p95/镜像构建/no_proxy×CA 矩阵七组在 `cann:9.0.0-a3-ubuntu22.04-py3.12` 容器里各跑一遍（多验 CA 信任路径 + 镜像内 gitconfig 形态）；容器层 job 用 needs 链串行（container hook 并发挂死竞态，issue #2） |
 | `容器层·dnf/yum（openEuler 24.03）` | R20：`swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/openeuler/openeuler:24.03` 里真实跑 `dnf makecache` + `dnf install tree` + `yum install jq`；首步 dnf 装 `git-core` 引导 checkout。这是套件里唯一覆盖 RHEL 系 CA 信任路径（anchors + `update-ca-trust`，不靠 CA env）的样本 |
 | `uv 安装 PyTorch 索引 A/B` | opt-in（`only=t4`，容器层）：vllm-ascend CI 的 uv 索引配置 A/B。同一份依赖清单（torch 系列取 vllm-ascend 的固定版本 + 20 个普通依赖）用现行配置（PyTorch 索引在 `UV_EXTRA_INDEX_URL` 里）和新配置（`UV_TORCH_BACKEND=cpu`）各装进一个独立 venv，断言两次安装的 freeze 一致、torch 系列为 `+cpu`、新配置对 PyTorch 索引的查询只剩 PyTorch 生态包。独立脚本 `repro-uv-torch-index.sh`；挂在容器链末尾，`always()` 保证只选本用例时照常执行 |
+| `uv 安装序列重放 A/B` | opt-in（`only=t5`，容器层）：重放 vllm-ascend 310P 作业的安装序列（vllm 源码安装 → 卸载 triton → uc-manager → requirements-dev.txt → mooncake → triton-ascend → vllm-ascend 构建 → 卸载 triton），现行配置与 `UV_TORCH_BACKEND=cpu` 各跑一遍，断言每一步退出码一致、freeze 逐行一致、torch 系列为 `+cpu`、新配置对 PyTorch 索引的查询只剩 PyTorch 生态包。独立脚本 `repro-uv-torch-index-full.sh`；挂在容器链末尾，`always()` 保证只选本用例时照常执行 |
 | `汇总` | 聚合全部 job 结果表到 GITHUB_STEP_SUMMARY |
 
 ## 四、看结果
