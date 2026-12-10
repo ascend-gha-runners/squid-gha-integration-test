@@ -538,7 +538,9 @@ RESULTS=/tmp/uv-torch-index bash test-squid/repro-uv-torch-index.sh
 ### uv-torch-index-full 组（重放 vllm-ascend 310P 安装序列，容器层 opt-in）
 
 背景同 T4。T4 用一份 23 项的简化清单验证「装到的包不变」；本组重放 310P 作业真实
-的安装序列，确认换配置后整条链路的每一步都成立。序列取自 `_selected_tests.yaml`
+的安装序列，确认换配置后整条链路的每一步都成立。臂同样有 A/B/C 三条（C 为换源：
+PyTorch 索引换成上海交大镜像，其余与 A 完全相同），`UV_TORCH_ARMS` 选臂，默认
+`ABC`。序列取自 `_selected_tests.yaml`
 （`npu_type=310p`）与成功作业 146600498076 的日志：
 
 ```
@@ -561,7 +563,7 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 
 | 阶段 | 场景 | 判定 |
 |---|---|---|
-| `uv-torch-index-full-ab` | 克隆 vllm（`VLLM_SHA`，默认事故 run 的 `65ada0c`）与 vllm-ascend（`VLLM_ASCEND_SHA`，默认 `530e913b`），在 CANN 容器里用现行配置（A）与新配置（B）各跑一遍上面的序列，各装进一个独立 venv，A 跑完即删 venv。两次都经 runner 注入的 squid | ① 每一步在 A、B 下的退出码一致；② A、B 的 `uv pip freeze` 逐行一致且非空；③ B 的 torch / torchvision / torchaudio 为 `+cpu`；④ B 的 venv 能 import torch 且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询只剩 PyTorch 生态包且明显少于 A。任一不满足 = **FAIL**；无代理、装不上 uv、克隆失败 = SKIP。某一步在 A、B 下都失败时只记录（与索引配置无关的环境问题），不单独判红 |
+| `uv-torch-index-full-ab` | 克隆 vllm（`VLLM_SHA`，默认事故 run 的 `65ada0c`）与 vllm-ascend（`VLLM_ASCEND_SHA`，默认 `530e913b`），在 CANN 容器里用现行配置（A）、新配置（B）、换源（C：PyTorch 索引换成上海交大镜像）各跑一遍上面的序列，各装进一个独立 venv，跑完即删 venv。每次都经 runner 注入的 squid | ① 每一步在各臂下的退出码一致；② 各臂的 `uv pip freeze` 与 A 逐行一致且非空；③ 各臂的 torch / torchvision / torchaudio 为 `+cpu`；④ 各臂的 venv 能 import torch 且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询只剩 PyTorch 生态包且明显少于 A；⑥ C 一次都没查 `download.pytorch.org`，查询全部落在 `mirror.sjtu.edu.cn`，且查询的包集合与 A 相同。任一不满足 = **FAIL**；无代理、装不上 uv、克隆失败 = SKIP。某一步在各臂下都失败时只记录（与索引配置无关的环境问题），不单独判红 |
 
 与真实作业的偏离（都不改变索引选择）：装进独立 venv 而非系统 Python；不拉
 vllm-ascend 子模块（内核不编译）；走 csrc 缓存命中的分支（成功作业走的也是这一支，

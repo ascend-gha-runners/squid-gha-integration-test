@@ -16,6 +16,9 @@
 # A 现行配置：UV_EXTRA_INDEX_URL 含 PyTorch 索引 + unsafe-best-match
 # B 新配置：  UV_EXTRA_INDEX_URL 不含 PyTorch 索引 + UV_TORCH_BACKEND=cpu
 #            （vllm-project/vllm-ascend#25415）
+# C 换源：    UV_EXTRA_INDEX_URL 里把 PyTorch 索引换成上海交大镜像
+#            （https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/，与官方同构、
+#            wheel 的 sha256 相同、带 PEP 658 metadata），其余与 A 完全相同
 #
 # 判定（全部满足才 PASS）：
 #   ① 每一步在 A、B 下的退出码一致
@@ -24,6 +27,8 @@
 #   ④ B 的 venv 能 import torch，且 torch.version.cuda 为空（CPU 构建）
 #   ⑤ B 对 download.pytorch.org 包页的查询（取自各步 `uv pip install -v` 日志）
 #      只剩 PyTorch 生态包，且明显少于 A
+#   ⑥ C 一次都没查 download.pytorch.org，查询全部落在 mirror.sjtu.edu.cn，
+#      且查询的包集合与 A 相同
 #
 # 与真实作业的偏离（都不改变索引选择）：
 #   - 装进独立 venv，不装系统 Python（作业是 UV_SYSTEM_PYTHON=1）——两套配置
@@ -53,6 +58,12 @@ rec() { printf '%s\t%s\n' "$1" "$2" >> "$TSV"; }
 HW_PYPI="https://repo.huaweicloud.com/ascend/repos/pypi"
 HW_NIGHTLY="https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
 PT_CPU="https://download.pytorch.org/whl/cpu/"
+PT_SJTU="${UV_TORCH_PT_SJTU:-https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/}"
+PT_HOST='download\.pytorch\.org'
+PT_PATH='whl/cpu'
+SJTU_HOST='mirror\.sjtu\.edu\.cn'
+SJTU_PATH='pytorch-wheels/cpu'
+ARMS="${UV_TORCH_ARMS:-ABC}"
 # UV_TORCH_BACKEND 只对 PyTorch 生态包使用 PyTorch 索引，B 允许查询的包以此为准
 PT_FAMILY=" torch torchvision torchaudio torchcodec triton triton-ascend "
 VLLM_SHA="${VLLM_SHA:-65ada0c40e18d1100deee9c3deb351326a309e82}"
@@ -124,11 +135,13 @@ echo "== 克隆 vllm / vllm-ascend"
 clone_at https://github.com/vllm-project/vllm "$VLLM_SHA" "$WORK/vllm" || { rec verdict SKIP:clone-failed; exit 2; }
 clone_at https://github.com/vllm-project/vllm-ascend "$VLLM_ASCEND_SHA" "$WORK/vllm-ascend" || { rec verdict SKIP:clone-failed; exit 2; }
 
-# uv -v 日志里出现过的 PyTorch 索引包页，去重后一行一个（规范化成小写连字符）
+# lookups <索引域名正则> <索引路径前缀> <日志…>：该索引上被查过的包页，去重排序
 lookups() {
+    local hostre="$1" prefix="$2"
+    shift 2
     cat "$@" 2>/dev/null \
-        | grep -oE 'download\.pytorch\.org/whl/cpu/[A-Za-z0-9._-]+/' \
-        | sed -e 's#.*/cpu/##' -e 's#/$##' -e 's/_/-/g' | tr 'A-Z' 'a-z' | sort -u
+        | grep -oE "${hostre}/${prefix}/[A-Za-z0-9._-]+/" \
+        | sed -e "s#.*/${prefix}/##" -e 's#/$##' -e 's/_/-/g' | tr 'A-Z' 'a-z' | sort -u
 }
 
 fails=0
@@ -139,17 +152,22 @@ fail_line() { echo "❌ $*"; fails=$((fails + 1)); }
 run_config() {
     local name="$1" venv="$WORK/$1.venv" extra tb start end
     local -a envv
-    if [ "$name" = A ]; then
-        extra="$HW_PYPI $HW_NIGHTLY $PT_CPU"; tb=0
-    else
-        extra="$HW_PYPI $HW_NIGHTLY"; tb=1
-    fi
+    case "$name" in
+        A) extra="$HW_PYPI $HW_NIGHTLY $PT_CPU";  tb=0 ;;
+        B) extra="$HW_PYPI $HW_NIGHTLY";          tb=1 ;;
+        C) extra="$HW_PYPI $HW_NIGHTLY $PT_SJTU"; tb=0 ;;
+        *) echo "❌ 未知臂 $name"; return 1 ;;
+    esac
     envv=( -u UV_TORCH_BACKEND -u UV_FIND_LINKS -u UV_INDEX -u UV_DEFAULT_INDEX
            UV_NO_CACHE=1 UV_HTTP_TIMEOUT=120 UV_INDEX_STRATEGY=unsafe-best-match
            "UV_EXTRA_INDEX_URL=$extra" )
     [ "$tb" = 1 ] && envv+=( UV_TORCH_BACKEND=cpu )
 
-    echo "== $name：$( [ "$tb" = 1 ] && echo '新配置（UV_TORCH_BACKEND=cpu）' || echo '现行配置（PyTorch 索引在 UV_EXTRA_INDEX_URL）')"
+    case "$name" in
+        A) echo "== A：现行配置（PyTorch 索引 = 官方 download.pytorch.org）" ;;
+        B) echo "== B：新配置（索引移出 UV_EXTRA_INDEX_URL，UV_TORCH_BACKEND=cpu）" ;;
+        C) echo "== C：换源（PyTorch 索引 = 上海交大镜像，其余与 A 相同）" ;;
+    esac
     uv venv -q --seed --python "$PY" "$venv" >"$RESULTS/$name.venv.log" 2>&1 \
         || { echo "❌ $name venv 创建失败（$(tail -1 "$RESULTS/$name.venv.log")）"; rec "${name}_venv_rc" 1; return 1; }
     rec "${name}_venv_rc" 0
@@ -189,77 +207,89 @@ run_config() {
         >"$RESULTS/$name.import.txt" 2>&1
     rec "${name}_import_rc" "$?"
     rec "${name}_import" "$(tail -2 "$RESULTS/$name.import.txt" | tr '\n' ' ' | cut -c1-200)"
-    lookups "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
-    rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")"
+    case "$name" in
+        C) lookups "$SJTU_HOST" "$SJTU_PATH" "$RESULTS/$name".step*.log >"$RESULTS/$name.mirror-lookups"
+           lookups "$PT_HOST"  "$PT_PATH"  "$RESULTS/$name".step*.log >"$RESULTS/$name.official-lookups"
+           rec "${name}_mirror_lookups" "$(wc -l < "$RESULTS/$name.mirror-lookups")"
+           rec "${name}_official_lookups" "$(wc -l < "$RESULTS/$name.official-lookups")" ;;
+        *) lookups "$PT_HOST" "$PT_PATH" "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
+           rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")" ;;
+    esac
     rm -rf "$venv"
 }
 
-run_config A
-run_config B
+for arm in $(printf '%s' "$ARMS" | grep -o .); do run_config "$arm"; done
 
 # ── 判定 ──
 echo "== 判定"
+ARMS_RUN="$(printf '%s' "$ARMS" | grep -o . | tr '\n' ' ')"
+step_rc()   { awk -F'\t' -v k="$1_step${2}_" '$1 ~ "^"k && $1 ~ /_rc$/{print $2}' "$TSV" | head -1; }
+step_name() { awk -F'\t' -v k="A_step${1}_" '$1 ~ "^"k && $1 ~ /_rc$/{sub("^"k,"",$1); sub("_rc$","",$1); print $1}' "$TSV" | head -1; }
 
-# ① 每一步退出码一致
+# ① 每一步在各臂下的退出码一致
 asym=0
 for n in 1 2 3 4 5 6 7 8; do
-    a="$(awk -F'\t' -v k="A_step${n}_" '$1 ~ "^"k && $1 ~ /_rc$/{print $2}' "$TSV" | head -1)"
-    b="$(awk -F'\t' -v k="B_step${n}_" '$1 ~ "^"k && $1 ~ /_rc$/{print $2}' "$TSV" | head -1)"
-    label="$(awk -F'\t' -v k="A_step${n}_" '$1 ~ "^"k && $1 ~ /_rc$/{sub("^"k,"",$1); sub("_rc$","",$1); print $1}' "$TSV" | head -1)"
-    if [ "${a:-x}" != "${b:-x}" ]; then
-        fail_line "① step $n（$label）退出码不一致：A=$a B=$b"
-        asym=1
-    elif [ "${a:-0}" != 0 ]; then
-        echo "⚠️ step $n（$label）在 A、B 下都失败（rc=$a），与索引配置无关的环境问题；tail："
-        tail -3 "$RESULTS/A.step$n.log" | sed 's/^/    | A /'
-        tail -3 "$RESULTS/B.step$n.log" | sed 's/^/    | B /'
+    ref="$(step_rc A "$n")"
+    label="$(step_name "$n")"
+    for arm in $ARMS_RUN; do
+        [ "$arm" = A ] && continue
+        rc="$(step_rc "$arm" "$n")"
+        if [ "${ref:-x}" != "${rc:-x}" ]; then
+            fail_line "① step $n（$label）退出码不一致：A=$ref $arm=$rc"
+            asym=1
+        elif [ "${ref:-0}" != 0 ]; then
+            echo "⚠️ step $n（$label）在 A、$arm 下都失败（rc=$ref），与索引配置无关的环境问题；tail："
+            tail -3 "$RESULTS/A.step$n.log" | sed 's/^/    | A /'
+            tail -3 "$RESULTS/$arm.step$n.log" | sed "s/^/    | $arm /"
+        fi
+    done
+done
+[ "$asym" = 0 ] && pass_line "① 每一步的退出码在 A、${ARMS_RUN}下一致"
+
+# ② 冻结清单一致；③ torch 系列 +cpu；④ import
+for arm in $ARMS_RUN; do
+    [ "$arm" = A ] && continue
+    na=$(wc -l < "$RESULTS/A.freeze" 2>/dev/null || echo 0)
+    nx=$(wc -l < "$RESULTS/$arm.freeze" 2>/dev/null || echo 0)
+    if [ "$nx" -lt 10 ] || [ "$na" -lt 10 ]; then
+        fail_line "② 冻结清单为空或过小（A $na 行、$arm $nx 行）"
+    elif diff "$RESULTS/A.freeze" "$RESULTS/$arm.freeze" >"$RESULTS/freeze-$arm.diff"; then
+        pass_line "② $arm 与 A 安装结果一致（$nx 个包）"
+        rec "freeze_diff_lines_$arm" 0
+    else
+        fail_line "② $arm 与 A 安装结果不一致（$(grep -c '^[<>]' "$RESULTS/freeze-$arm.diff") 行差异，见 freeze-$arm.diff）"
+        rec "freeze_diff_lines_$arm" "$(grep -c '^[<>]' "$RESULTS/freeze-$arm.diff")"
+        head -20 "$RESULTS/freeze-$arm.diff" | sed 's/^/    | /'
+    fi
+
+    ver() { awk -F'==' -v p="$1" 'tolower($1)==p{print $2}' "$RESULTS/$arm.freeze"; }
+    cpu_ok=1
+    for p in torch torchvision torchaudio; do
+        v="$(ver "$p")"
+        rec "${arm}_$p" "${v:-MISSING}"
+        case "$v" in *+cpu) ;; *) cpu_ok=0 ;; esac
+    done
+    if [ "$cpu_ok" = 1 ]; then
+        pass_line "③ $arm 的 torch / torchvision / torchaudio 都是 +cpu 版本"
+    else
+        fail_line "③ $arm 的 torch 系列不是 +cpu 版本（$(for p in torch torchvision torchaudio; do printf '%s==%s ' "$p" "$(ver "$p")"; done)）"
+    fi
+
+    rc_x="$(awk -F'\t' -v k="${arm}_import_rc" '$1==k{print $2}' "$TSV")"
+    rc_a="$(awk -F'\t' '$1=="A_import_rc"{print $2}' "$TSV")"
+    imp="$(tr '\n' ' ' < "$RESULTS/$arm.import.txt" 2>/dev/null)"
+    if [ "${rc_x:-1}" = 0 ] && grep -q ' None' "$RESULTS/$arm.import.txt" 2>/dev/null; then
+        pass_line "④ $arm 能 import torch 系列，torch.version.cuda 为空（$imp）"
+    elif [ "${rc_x:-1}" = 0 ]; then
+        fail_line "④ $arm 能 import 但 torch.version.cuda 不是空（$imp）"
+    elif [ "${rc_a:-1}" != 0 ]; then
+        echo "⚠️ A、$arm 的 venv 都 import 不了 torch（A rc=$rc_a、$arm rc=$rc_x）——与索引配置无关的环境问题，④ 不判定"
+    else
+        fail_line "④ $arm 的 venv import 失败而 A 正常（$arm rc=$rc_x）"
     fi
 done
-[ "$asym" = 0 ] && pass_line "① 每一步的退出码在 A、B 下一致"
 
-# ② 冻结清单一致
-na=$(wc -l < "$RESULTS/A.freeze" 2>/dev/null || echo 0)
-nb=$(wc -l < "$RESULTS/B.freeze" 2>/dev/null || echo 0)
-if [ "$nb" -lt 10 ] || [ "$na" -lt 10 ]; then
-    fail_line "② 冻结清单为空或过小（A $na 行、B $nb 行）"
-elif diff "$RESULTS/A.freeze" "$RESULTS/B.freeze" >"$RESULTS/freeze.diff"; then
-    pass_line "② A、B 安装结果一致（$nb 个包）"
-    rec freeze_diff_lines 0
-else
-    fail_line "② A、B 安装结果不一致（$(grep -c '^[<>]' "$RESULTS/freeze.diff") 行差异，见 freeze.diff）"
-    rec freeze_diff_lines "$(grep -c '^[<>]' "$RESULTS/freeze.diff")"
-    head -20 "$RESULTS/freeze.diff" | sed 's/^/    | /'
-fi
-
-# ③ torch 系列为 +cpu
-ver() { awk -F'==' -v p="$1" 'tolower($1)==p{print $2}' "$RESULTS/B.freeze"; }
-cpu_ok=1
-for p in torch torchvision torchaudio; do
-    v="$(ver "$p")"
-    rec "B_$p" "${v:-MISSING}"
-    case "$v" in *+cpu) ;; *) cpu_ok=0 ;; esac
-done
-if [ "$cpu_ok" = 1 ]; then
-    pass_line "③ B 的 torch / torchvision / torchaudio 都是 +cpu 版本"
-else
-    fail_line "③ B 的 torch 系列不是 +cpu 版本（$(for p in torch torchvision torchaudio; do printf '%s==%s ' "$p" "$(ver "$p")"; done)）"
-fi
-
-# ④ import（A 也 import 不了时属环境问题，只记录）
-rc_a="$(awk -F'\t' '$1=="A_import_rc"{print $2}' "$TSV")"
-rc_b="$(awk -F'\t' '$1=="B_import_rc"{print $2}' "$TSV")"
-imp="$(tr '\n' ' ' < "$RESULTS/B.import.txt" 2>/dev/null)"
-if [ "${rc_b:-1}" = 0 ] && grep -q ' None' "$RESULTS/B.import.txt" 2>/dev/null; then
-    pass_line "④ B 能 import torch 系列，torch.version.cuda 为空（$imp）"
-elif [ "${rc_b:-1}" = 0 ]; then
-    fail_line "④ B 能 import 但 torch.version.cuda 不是空（$imp）"
-elif [ "${rc_a:-1}" != 0 ]; then
-    echo "⚠️ A、B 的 venv 都 import 不了 torch（A rc=$rc_a、B rc=$rc_b）——与索引配置无关的环境问题，④ 不判定"
-else
-    fail_line "④ B 的 venv import 失败而 A 正常（rc B=$rc_b）"
-fi
-
-# ⑤ PyTorch 索引查询
+# ⑤ B 在官方索引上只查 PyTorch 生态包
 n_a=$(wc -l < "$RESULTS/A.pytorch-lookups")
 n_b=$(wc -l < "$RESULTS/B.pytorch-lookups")
 rec pytorch_lookups_b_pkgs "$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
@@ -274,10 +304,32 @@ else
     fi
 fi
 
+# ⑥ C 全部落在镜像，且包集合与 A 相同
+if printf '%s' "$ARMS" | grep -q C; then
+    n_c=$(wc -l < "$RESULTS/C.mirror-lookups" 2>/dev/null || echo 0)
+    n_c_off=$(wc -l < "$RESULTS/C.official-lookups" 2>/dev/null || echo 0)
+    rec mirror_lookups_c "$n_c"
+    rec official_lookups_c "$n_c_off"
+    rec mirror_lookups_c_pkgs "$(tr '\n' ' ' < "$RESULTS/C.mirror-lookups" 2>/dev/null)"
+    if [ "$n_c" -lt 5 ]; then
+        fail_line "⑥ C 在镜像上只查到 $n_c 个包页——换源可能没生效"
+    elif [ "$n_c_off" -ne 0 ]; then
+        fail_line "⑥ C 仍有 $n_c_off 个包页查了官方索引（静默回落）：$(tr '\n' ' ' < "$RESULTS/C.official-lookups")"
+    elif ! diff -q "$RESULTS/A.pytorch-lookups" "$RESULTS/C.mirror-lookups" >/dev/null 2>&1; then
+        diff "$RESULTS/A.pytorch-lookups" "$RESULTS/C.mirror-lookups" | sed 's/^/    | /'
+        fail_line "⑥ C 的包集合与 A 不同（见上方 diff）——镜像与官方索引不同构"
+    else
+        pass_line "⑥ C 全部查询落在镜像（$n_c 个包，与 A 集合一致），官方索引 0 次"
+    fi
+fi
+
 echo "== 证据（$RESULTS）"
+for arm in $ARMS_RUN; do
+    echo "-- $arm 的 torch 系列：$(grep -iE '^(torch|torchvision|torchaudio)==' "$RESULTS/$arm.freeze" 2>/dev/null | tr '\n' ' ')"
+done
 echo "A 查询的 PyTorch 索引包页（$n_a）：$(tr '\n' ' ' < "$RESULTS/A.pytorch-lookups")"
 echo "B 查询的 PyTorch 索引包页（$n_b）：$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
-echo "-- B 的 torch 系列：$(grep -iE '^(torch|torchvision|torchaudio)==' "$RESULTS/B.freeze" 2>/dev/null | tr '\n' ' ')"
+[ -f "$RESULTS/C.mirror-lookups" ] && echo "C 查询的镜像包页（$(wc -l < "$RESULTS/C.mirror-lookups")）：$(tr '\n' ' ' < "$RESULTS/C.mirror-lookups")"
 
 if [ "$fails" -eq 0 ]; then
     rec verdict PASS
