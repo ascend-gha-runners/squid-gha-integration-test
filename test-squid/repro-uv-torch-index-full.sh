@@ -61,6 +61,7 @@ VLLM_ASCEND_SHA="${VLLM_ASCEND_SHA:-530e913bb810108526ec37fd2e5732e36d0d8c24}"
 # runner 上，npu-smi 不存在，vllm-ascend 的 setup.py 会直接报错，因此按 310P 显式给
 # （Atlas 300I Duo = ascend310p1）。
 SOC_VERSION="${SOC_VERSION:-ascend310p1}"
+export SOC_VERSION
 
 PX="${PX:-${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}}"
 [ -z "$PX" ] && {
@@ -179,7 +180,7 @@ run_config() {
     run_step 4 requirements-dev        "$WORK/vllm-ascend" uv  ""                          -r requirements-dev.txt
     run_step 5 mooncake                "$WORK/vllm-ascend" uv  ""                          'mooncake-transfer-engine-npu===0.3.14.post1'
     run_step 6 triton-ascend           "$WORK/vllm-ascend" uv  ""                          --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
-    run_step 7 vllm-ascend-build       "$WORK/vllm-ascend" uv  "COMPILE_CUSTOM_KERNELS=0 SOC_VERSION=$SOC_VERSION" -e .
+    run_step 7 vllm-ascend-build       "$WORK/vllm-ascend" uv  "COMPILE_CUSTOM_KERNELS=0"   -e .
     run_step 8 pip-uninstall-tritons   "$WORK/vllm-ascend" pip ""                          uninstall -y triton-ascend triton
 
     uv pip freeze --no-cache --python "$venv/bin/python" 2>/dev/null | sort >"$RESULTS/$name.freeze"
