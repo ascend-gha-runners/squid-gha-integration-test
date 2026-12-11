@@ -16,14 +16,10 @@
 # A 现行配置：UV_EXTRA_INDEX_URL 含 PyTorch 索引 + unsafe-best-match
 # B 新配置：  UV_EXTRA_INDEX_URL 不含 PyTorch 索引 + UV_TORCH_BACKEND=cpu
 #            （vllm-project/vllm-ascend#25415）
-# C 换源 + 换顺序：把 pypi.org 放进 UV_EXTRA_INDEX_URL，PyTorch 镜像
-#            （https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/）改成默认索引
-#            UV_DEFAULT_INDEX，配 unsafe-first-match，并用 A 的 freeze 生成
-#            torch 系列的 +cpu 约束（UV_CONSTRAINT）。
-#            目的：让「这个包不在 PyTorch 索引里」这类无意义查询不再发生——
-#            #45 里 86% 的 index 请求是 403，正是这批查询。约束不能省：
-#            不加约束时 pypi.org 的 CUDA 构建会先命中（实测会装成 30 个包的
-#            CUDA 版本，torch 不再是 +cpu）
+# C 加源：    A 原样，只在 UV_EXTRA_INDEX_URL 里多一个 https://pypi.org/simple。
+#            策略（unsafe-best-match）、默认索引（未设=pypi.org）、无约束，
+#            与 A 完全一致。验证「把 pypi.org 显式放进 extras 能不能让 PyTorch
+#            索引少被无意义查询」——A 里 pypi.org 只是 uv 的隐式默认索引
 #
 # 判定（全部满足才 PASS）：
 #   ① 每一步在 A、B 下的退出码一致
@@ -32,8 +28,8 @@
 #   ④ B 的 venv 能 import torch，且 torch.version.cuda 为空（CPU 构建）
 #   ⑤ B 对 download.pytorch.org 包页的查询（取自各步 `uv pip install -v` 日志）
 #      只剩 PyTorch 生态包，且明显少于 A
-#   ⑥ C 一次都没查 download.pytorch.org（全部落在 mirror.sjtu.edu.cn），
-#      且镜像上的查询数明显少于 A 对官方索引的查询数
+#   ⑥ 对照数据：C 对 PyTorch 索引的查询数是否比 A 少（少了说明加 pypi.org 有用；
+#      没少只记录，不判红——这是配置对比，不是回归门）
 #
 # 与真实作业的偏离（都不改变索引选择）：
 #   - 装进独立 venv，不装系统 Python（作业是 UV_SYSTEM_PYTHON=1）——两套配置
@@ -63,11 +59,8 @@ rec() { printf '%s\t%s\n' "$1" "$2" >> "$TSV"; }
 HW_PYPI="https://repo.huaweicloud.com/ascend/repos/pypi"
 HW_NIGHTLY="https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
 PT_CPU="https://download.pytorch.org/whl/cpu/"
-PT_SJTU="${UV_TORCH_PT_SJTU:-https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/}"
 PT_HOST='download\.pytorch\.org'
 PT_PATH='whl/cpu'
-SJTU_HOST='mirror\.sjtu\.edu\.cn'
-SJTU_PATH='pytorch-wheels/cpu'
 ARMS="${UV_TORCH_ARMS:-ABC}"
 # UV_TORCH_BACKEND 只对 PyTorch 生态包使用 PyTorch 索引，B 允许查询的包以此为准
 PT_FAMILY=" torch torchvision torchaudio torchcodec triton triton-ascend "
@@ -160,8 +153,8 @@ run_config() {
     case "$name" in
         A) extra="$HW_PYPI $HW_NIGHTLY $PT_CPU";  tb=0; defidx=""; strategy=unsafe-best-match; constraint="" ;;
         B) extra="$HW_PYPI $HW_NIGHTLY";          tb=1; defidx=""; strategy=unsafe-best-match; constraint="" ;;
-        C) extra="https://pypi.org/simple $HW_PYPI $HW_NIGHTLY"; tb=0; defidx="$PT_SJTU" \
-           strategy=unsafe-first-match constraint="$WORK/constraints-torch-cpu.txt" ;;
+        C) extra="https://pypi.org/simple $HW_PYPI $HW_NIGHTLY $PT_CPU"; tb=0; defidx="" \
+           strategy=unsafe-best-match constraint="" ;;
         *) echo "❌ 未知臂 $name"; return 1 ;;
     esac
     eopts=( -u UV_TORCH_BACKEND -u UV_FIND_LINKS -u UV_INDEX )
@@ -173,7 +166,7 @@ run_config() {
     case "$name" in
         A) echo "== A：现行配置（PyTorch 索引 = 官方 download.pytorch.org）" ;;
         B) echo "== B：新配置（索引移出 UV_EXTRA_INDEX_URL，UV_TORCH_BACKEND=cpu）" ;;
-        C) echo "== C：换源 + 换顺序（镜像当默认索引、pypi.org 进 extras、+cpu 约束）" ;;
+        C) echo "== C：A + pypi.org 进 UV_EXTRA_INDEX_URL" ;;
     esac
     uv venv -q --seed --python "$PY" "$venv" >"$RESULTS/$name.venv.log" 2>&1 \
         || { echo "❌ $name venv 创建失败（$(tail -1 "$RESULTS/$name.venv.log")）"; rec "${name}_venv_rc" 1; return 1; }
@@ -215,25 +208,14 @@ run_config() {
     rec "${name}_import_rc" "$?"
     rec "${name}_import" "$(tail -2 "$RESULTS/$name.import.txt" | tr '\n' ' ' | cut -c1-200)"
     case "$name" in
-        C) lookups "$SJTU_HOST" "$SJTU_PATH" "$RESULTS/$name".step*.log >"$RESULTS/$name.mirror-lookups"
-           lookups "$PT_HOST"  "$PT_PATH"  "$RESULTS/$name".step*.log >"$RESULTS/$name.official-lookups"
-           rec "${name}_mirror_lookups" "$(wc -l < "$RESULTS/$name.mirror-lookups")"
-           rec "${name}_official_lookups" "$(wc -l < "$RESULTS/$name.official-lookups")" ;;
+        C) lookups "$PT_HOST" "$PT_PATH" "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
+           rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")" ;;
         *) lookups "$PT_HOST" "$PT_PATH" "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
            rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")" ;;
     esac
     rm -rf "$venv"
 }
 
-# C 需要的 +cpu 约束：用 A 装出来的 torch 系列版本生成（所以 A 必须先跑）
-run_config A
-if [ -f "$RESULTS/A.freeze" ]; then
-    for p in torch torchvision torchaudio; do
-        v="$(awk -F'==' -v p="$p" 'tolower($1)==p{print $2}' "$RESULTS/A.freeze")"
-        [ -n "$v" ] && printf '%s==%s\n' "$p" "$v"
-    done > "$WORK/constraints-torch-cpu.txt"
-    rec torch_cpu_constraint "$(tr '\n' ' ' < "$WORK/constraints-torch-cpu.txt")"
-fi
 for arm in $(printf '%s' "$ARMS" | grep -o .); do
     [ "$arm" = A ] && continue
     run_config "$arm"
@@ -323,21 +305,15 @@ else
     fi
 fi
 
-# ⑥ C 对官方索引 0 次查询，且镜像查询数明显少于 A
+# ⑥ 对照：C 的 PyTorch 索引查询数 vs A（配置对比，不判红）
 if printf '%s' "$ARMS" | grep -q C; then
-    n_c=$(wc -l < "$RESULTS/C.mirror-lookups" 2>/dev/null || echo 0)
-    n_c_off=$(wc -l < "$RESULTS/C.official-lookups" 2>/dev/null || echo 0)
-    rec mirror_lookups_c "$n_c"
-    rec official_lookups_c "$n_c_off"
-    rec mirror_lookups_c_pkgs "$(tr '\n' ' ' < "$RESULTS/C.mirror-lookups" 2>/dev/null)"
-    if [ "$n_c" -lt 1 ]; then
-        fail_line "⑥ C 在镜像上 0 次查询——换源/换顺序没生效"
-    elif [ "$n_c_off" -ne 0 ]; then
-        fail_line "⑥ C 仍有 $n_c_off 个包页查了官方索引（静默回落）：$(tr '\n' ' ' < "$RESULTS/C.official-lookups")"
-    elif [ "$n_c" -ge "$n_a" ]; then
-        echo "⚠️ ⑥ C 的镜像查询数 $n_c 不少于 A 的官方索引查询数 $n_a——换顺序没有减少无意义查询"
+    n_c=$(wc -l < "$RESULTS/C.pytorch-lookups" 2>/dev/null || echo 0)
+    rec pytorch_lookups_c "$n_c"
+    rec pytorch_lookups_c_pkgs "$(tr '\n' ' ' < "$RESULTS/C.pytorch-lookups" 2>/dev/null)"
+    if [ "$n_c" -lt "$n_a" ]; then
+        pass_line "⑥ C 对 PyTorch 索引只查了 $n_c 个包页（A：$n_a 个）——加 pypi.org 有效"
     else
-        pass_line "⑥ C 官方索引 0 次查询，镜像只查了 $n_c 个包页（A 对官方索引查了 $n_a 个）"
+        echo "⚠️ ⑥ C 对 PyTorch 索引查了 $n_c 个包页（A：$n_a 个）——加 pypi.org 没有减少查询"
     fi
 fi
 
@@ -347,7 +323,7 @@ for arm in $ARMS_RUN; do
 done
 echo "A 查询的 PyTorch 索引包页（$n_a）：$(tr '\n' ' ' < "$RESULTS/A.pytorch-lookups")"
 echo "B 查询的 PyTorch 索引包页（$n_b）：$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
-[ -f "$RESULTS/C.mirror-lookups" ] && echo "C 查询的镜像包页（$(wc -l < "$RESULTS/C.mirror-lookups")）：$(tr '\n' ' ' < "$RESULTS/C.mirror-lookups")"
+[ -f "$RESULTS/C.pytorch-lookups" ] && echo "C 查询的 PyTorch 索引包页（$(wc -l < "$RESULTS/C.pytorch-lookups")）：$(tr '\n' ' ' < "$RESULTS/C.pytorch-lookups")"
 
 if [ "$fails" -eq 0 ]; then
     rec verdict PASS
