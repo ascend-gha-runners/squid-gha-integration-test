@@ -574,6 +574,31 @@ jobs:
           path: /tmp/test-squid-results/
           if-no-files-found: warn
 
+  pytorch-index:
+    name: PyTorch 索引改道契约（W6，opt-in）
+    # issue #45：gy-003 的 vllm-ascend 日测被 download.pytorch.org 的 403 探测长尾打挂。
+    # 改道实现有 rewrite / 302 两条路，但客户端判据相同：索引页最终来自镜像、页内 href
+    # 按客户端规则解析出的 wheel/metadata 可取、未托管包是 404 而不是 403。
+    # 2026-12-11 gy-006 实测：透明 rewrite 必须同时映射镜像页的 root-relative 前缀
+    # （/pytorch-wheels、/pypi-packages），否则客户端把它们拼回 download.pytorch.org → 403。
+    # opt-in：only 含 w6 / pytorch-index 才跑。
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',w6,') || contains(format(',{0},', inputs.only), ',pytorch-index,')) }}
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 W6
+        run: bash test-squid/run-suite.sh --mode pytorch-index
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-pytorch-index
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
+
   pip-metadata:
     name: PEP 658 metadata 不缓存（编码变体毒化）
     # 2026-10-31 pip hash 校验事故：download-r2.pytorch.org 等 CDN 按

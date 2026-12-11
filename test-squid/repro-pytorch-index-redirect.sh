@@ -30,7 +30,7 @@
 # =============================================================================
 set -u
 
-RESULT_DIR="${RESULT_DIR:-/tmp/test-squid-results}"
+RESULT_DIR="${RESULT_DIR:-${RESULTS:-/tmp/test-squid-results}}"
 mkdir -p "$RESULT_DIR"
 DETAIL="$RESULT_DIR/pytorch-index-redirect.tsv"
 PHASE="$RESULT_DIR/pytorch-index-redirect.phase.log"

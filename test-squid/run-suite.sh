@@ -2195,6 +2195,14 @@ elif [ "$MODE" = "apt-byhash" ]; then
     run_timed apt-byhash-immut    "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" immutable
     run_timed apt-byhash-hit      "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" byhash
     run_timed apt-byhash-mutable  "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" mutable
+elif [ "$MODE" = "pytorch-index" ]; then
+    # W6（issue #45）：PyTorch 索引改道对客户端是否成立。判据与实现无关——索引页
+    # 最终来自镜像、页内 href 按客户端规则解析出的 wheel/metadata 可取、未托管包 404。
+    # 2026-12-11 gy-006 实测：透明 rewrite 若不接住镜像页的 root-relative 前缀
+    # （/pytorch-wheels、/pypi-packages），客户端会把它们拼到 download.pytorch.org 上 403。
+    run_timed env-snapshot        "$LAYER" env-snapshot
+    run_timed meta-trace          "$LAYER" meta-trace
+    run_timed pytorch-index       "$LAYER" env RESULT_DIR="$RESULTS_DIR" bash "$SCRIPT_DIR/repro-pytorch-index-redirect.sh"
 elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # gy-006 专属：runner gitconfig 的 insteadOf 把 github.com 改写到集群内 git-cdn
     # （.svc.cluster.local 在 NO_PROXY 内，流量不经 squid）。缺陷：客户端带 Basic
@@ -2206,7 +2214,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | pytorch-index）" >&2
     exit 2
 fi
 
