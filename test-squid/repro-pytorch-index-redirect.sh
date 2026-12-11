@@ -97,8 +97,9 @@ else
 fi
 
 # --- A2 wheel：按客户端规则解析 href 后必须可取 ------------------------------
-anchor="$(grep -o '<a [^>]*href="[^"#]*"[^>]*>' "$TMP/b1" | grep -v '\.asc' | head -1)"
+anchor="$(grep -o '<a [^>]*href="[^"]*"[^>]*>' "$TMP/b1" | grep -v '\.asc' | head -1)"
 href="$(printf '%s' "$anchor" | sed -n 's/.*href="\([^"]*\)".*/\1/p')"
+href="${href%%#*}"
 case "$href" in
     http*) whl="$href" ;;
     /*)    whl="$(host_of "$eff")$href" ;;
