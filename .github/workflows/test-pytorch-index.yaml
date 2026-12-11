@@ -1,0 +1,67 @@
+name: test-pytorch-index
+
+# PyTorch 索引改道契约（W6，与 test-squid.yaml / test-git302.yaml 分开）
+#
+# 背景：squid-gha-integration-test#45 里 120s 卡顿全部落在 PyTorch 索引页
+#   （/whl/<flavor>/<pkg>/，CloudFront 403 且负响应不缓存）。改道方案有两条实现路径
+#   （透明 rewrite / 302），但**客户端判据相同**：索引页可取、页内 href 解析出的
+#   wheel 与 metadata 可取、未托管包是 404 而不是 403。本 workflow 只断言这些，
+#   不绑定实现；用例见 test-squid/repro-pytorch-index-redirect.sh（CASES.md W6）。
+#
+# 前置：runner 已注入 squid（HTTP(S)_PROXY + CA），脚本不用 -k。
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'runner 标签 JSON 数组（数组内多标签为 AND 关系；需已注入 squid）'
+        required: false
+        default: '["linux-amd64-cpu-2", "gy-006"]'
+        type: string
+      index:
+        description: 'PT_INDEX 索引 base（默认 https://download.pytorch.org/whl/cpu/）'
+        required: false
+        default: ''
+        type: string
+      expect_403:
+        description: 'PT_EXPECT_403 1=基线对照（改道关闭，期望索引探测 403）'
+        required: false
+        default: '0'
+        type: string
+
+jobs:
+  pytorch-index:
+    name: PyTorch 索引改道契约
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 W6
+        env:
+          PT_INDEX: ${{ inputs.index }}
+          PT_EXPECT_403: ${{ inputs.expect_403 }}
+        run: bash test-squid/repro-pytorch-index-redirect.sh
+
+      - name: 写入 Step Summary
+        if: always()
+        run: |
+          {
+            echo "## test-pytorch-index（W6）"
+            echo '```'
+            cat /tmp/test-squid-results/pytorch-index-redirect.phase.log 2>/dev/null || echo '(无 phase log)'
+            echo '```'
+            echo
+            echo "### 用例明细（case / result / detail）"
+            echo '```'
+            cat /tmp/test-squid-results/pytorch-index-redirect.tsv 2>/dev/null || echo '(无 tsv)'
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-pytorch-index
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
