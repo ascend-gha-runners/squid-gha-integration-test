@@ -143,7 +143,7 @@ clone_at() {
 }
 echo "== 克隆 vllm / vllm-ascend"
 clone_at https://github.com/vllm-project/vllm "$VLLM_SHA" "$WORK/vllm" || { rec verdict SKIP:clone-failed; exit 2; }
-clone_at https://github.com/vllm-project/vllm-ascend "$VLLM_ASCEND_SHA" "$WORK/vllm-ascend" || { rec verdict SKIP:clone-failed; exit 2; }
+clone_at https://github.com/vllm-project/vllm-ascend "$VLLM_ASCEND_SHA" "$adir" || { rec verdict SKIP:clone-failed; exit 2; }
 
 # lookups <索引域名正则> <索引路径前缀> <日志…>：该索引上被查过的包页，去重排序
 lookups() {
@@ -161,6 +161,12 @@ fail_line() { echo "❌ $*"; fails=$((fails + 1)); }
 # run_config <A|B>：独立 venv 里跑完整序列，冻结清单后删除 venv
 run_config() {
     local name="$1" venv="$WORK/$1.venv" extra tb start end defidx strategy constraint
+    # 每臂一份干净的源码副本：臂之间不继承 build/ .egg-info 等半成品，
+    # 否则 A 失败会污染 B/E，稳定性统计就失真
+    local vdir="$WORK/vllm-$name" adir="$WORK/vllm-ascend-$name"
+    rm -rf "$vdir" "$adir"
+    cp -a "$WORK/vllm" "$vdir" 2>/dev/null && cp -a "$adir" "$adir" 2>/dev/null \
+        || { echo "❌ $name 源码副本失败"; rec "${name}_venv_rc" 1; return 1; }
     local -a eopts evars
     case "$name" in
         A) extra="$HW_PYPI $HW_NIGHTLY $PT_CPU";  tb=0; defidx=""; strategy=unsafe-best-match; constraint="" ;;
@@ -210,14 +216,14 @@ run_config() {
         return "$rc"
     }
 
-    run_step 1 vllm-from-source        "$WORK/vllm"        uv  "VLLM_TARGET_DEVICE=empty" .
-    run_step 2 pip-uninstall-triton    "$WORK/vllm"        pip ""                          uninstall -y triton
-    run_step 3 pip-uc-manager          "$WORK/vllm-ascend" pip ""                          install uc-manager
-    run_step 4 requirements-dev        "$WORK/vllm-ascend" uv  ""                          -r requirements-dev.txt
-    run_step 5 mooncake                "$WORK/vllm-ascend" uv  ""                          'mooncake-transfer-engine-npu===0.3.14.post1'
-    run_step 6 triton-ascend           "$WORK/vllm-ascend" uv  ""                          --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
-    run_step 7 vllm-ascend-build       "$WORK/vllm-ascend" uv  "COMPILE_CUSTOM_KERNELS=0"   -e .
-    run_step 8 pip-uninstall-tritons   "$WORK/vllm-ascend" pip ""                          uninstall -y triton-ascend triton
+    run_step 1 vllm-from-source        "$vdir"             uv  "VLLM_TARGET_DEVICE=empty" .
+    run_step 2 pip-uninstall-triton    "$vdir"             pip ""                          uninstall -y triton
+    run_step 3 pip-uc-manager          "$adir" pip ""                          install uc-manager
+    run_step 4 requirements-dev        "$adir" uv  ""                          -r requirements-dev.txt
+    run_step 5 mooncake                "$adir" uv  ""                          'mooncake-transfer-engine-npu===0.3.14.post1'
+    run_step 6 triton-ascend           "$adir" uv  ""                          --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+    run_step 7 vllm-ascend-build       "$adir" uv  "COMPILE_CUSTOM_KERNELS=0"   -e .
+    run_step 8 pip-uninstall-tritons   "$adir" pip ""                          uninstall -y triton-ascend triton
 
     uv pip freeze --no-cache --python "$venv/bin/python" 2>/dev/null | sort >"$RESULTS/$name.freeze"
     rec "${name}_packages" "$(wc -l < "$RESULTS/$name.freeze")"
@@ -233,7 +239,7 @@ run_config() {
         *) lookups "$PT_HOST" "$PT_PATH" "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
            rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")" ;;
     esac
-    rm -rf "$venv"
+    rm -rf "$venv" "$vdir" "$adir"
 }
 
 # A 先跑：后面的臂都要跟 A 比（②③④），A 的 freeze 也是基准
@@ -244,6 +250,28 @@ echo "== 判定"
 ARMS_RUN="$(printf '%s' "$ARMS" | grep -o . | tr '\n' ' ')"
 step_rc()   { awk -F'\t' -v k="$1_step${2}_" '$1 ~ "^"k && $1 ~ /_rc$/{print $2}' "$TSV" | head -1; }
 step_name() { awk -F'\t' -v k="A_step${1}_" '$1 ~ "^"k && $1 ~ /_rc$/{sub("^"k,"",$1); sub("_rc$","",$1); print $1}' "$TSV" | head -1; }
+
+# ⓪ 稳定性：每臂只看自己的 8 步是否全 0（不与其它臂比较）
+for arm in $ARMS_RUN; do
+    ok=1; failstep=""; total=0
+    for n in 1 2 3 4 5 6 7 8; do
+        rc="$(step_rc "$arm" "$n")"
+        sec="$(awk -F'\t' -v k="${arm}_step${n}_" '$1 ~ "^"k && $1 ~ /_seconds$/{print $2}' "$TSV" | head -1)"
+        [ -n "$sec" ] && total=$((total + sec))
+        if [ -n "$rc" ] && [ "$rc" != "0" ] && [ -z "$failstep" ]; then
+            failstep="step$n:$(step_name "$n") rc=$rc"
+            ok=0
+        fi
+    done
+    rec "${arm}_steps_ok" "$ok"
+    rec "${arm}_fail_step" "${failstep:-none}"
+    rec "${arm}_total_seconds" "$total"
+    if [ "$ok" = 1 ]; then
+        pass_line "⓪ $arm 八步全 0（${total}s）"
+    else
+        fail_line "⓪ $arm 失败于 $failstep"
+    fi
+done
 
 # ① 每一步在各臂下的退出码一致
 asym=0
