@@ -216,10 +216,8 @@ run_config() {
     rm -rf "$venv"
 }
 
-for arm in $(printf '%s' "$ARMS" | grep -o .); do
-    [ "$arm" = A ] && continue
-    run_config "$arm"
-done
+# A 先跑：后面的臂都要跟 A 比（②③④），A 的 freeze 也是基准
+for arm in $(printf '%s' "$ARMS" | grep -o .); do run_config "$arm"; done
 
 # ── 判定 ──
 echo "== 判定"
