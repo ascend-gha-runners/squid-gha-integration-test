@@ -582,7 +582,7 @@ jobs:
     # 2026-12-11 gy-006 实测：透明 rewrite 必须同时映射镜像页的 root-relative 前缀
     # （/pytorch-wheels、/pypi-packages），否则客户端把它们拼回 download.pytorch.org → 403。
     # opt-in：only 含 w6 / pytorch-index 才跑。
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',w6,') || contains(format(',{0},', inputs.only), ',pytorch-index,')) }}
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',w6,') || contains(format(',{0},', inputs.only), ',pytorch-index,'))) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
     timeout-minutes: 15
     steps:
