@@ -243,7 +243,16 @@ run_config() {
 }
 
 # A 先跑：后面的臂都要跟 A 比（②③④），A 的 freeze 也是基准
-for arm in $(printf '%s' "$ARMS" | grep -o .); do run_config "$arm"; done
+# 臂顺序每轮随机：固定 A→B→E 会让后面的臂吃 squid 热缓存，命中慢索引的机会被
+# 系统性压低（成功率被高估、耗时被低估）。shuf 不可用时用 awk 洗牌兜底。
+if command -v shuf >/dev/null 2>&1; then
+    ARM_SEQ="$(printf '%s' "$ARMS" | grep -o . | shuf | tr '\n' ' ')"
+else
+    ARM_SEQ="$(printf '%s' "$ARMS" | grep -o . | awk 'BEGIN{srand()} {a[NR]=$0} END{for(i=NR;i>1;i--){j=int(rand()*i)+1;t=a[i];a[i]=a[j];a[j]=t} for(i=1;i<=NR;i++) printf "%s ", a[i]}')"
+fi
+rec arm_sequence "$ARM_SEQ"
+echo "== 本轮臂顺序：$ARM_SEQ"
+for arm in $ARM_SEQ; do run_config "$arm"; done
 
 # ── 判定 ──
 echo "== 判定"
