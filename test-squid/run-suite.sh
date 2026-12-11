@@ -106,8 +106,10 @@ run_timed() {
     # 截断外层的 fd、真实报错被 NUL 覆盖（wlcb-001 run 41178106355 实证）。
     local plog="$RESULTS_DIR/$phase.phase.log"
     start=$(date +%s)
-    "$@" > "$plog" 2>&1
-    status=$?
+    # tee 同时落文件与 stdout：否则 GitHub 日志里除阶段首尾行外看不到任何过程
+    # （T5 单阶段跑 15–30 分钟，中间完全静默）。PIPESTATUS[0] 取真实退出码。
+    "$@" 2>&1 | tee "$plog"
+    status=${PIPESTATUS[0]}
     end=$(date +%s)
     sec=$((end - start))
     # exit 2 = SKIP 语义（场景不适用/无缓存头等数据记录，非失败）
