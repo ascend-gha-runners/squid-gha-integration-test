@@ -156,39 +156,12 @@ NOT-SELECTED，summary 里逐条列出。判定见 `CASES.md` 的 K5 一行：�
 实测结论（run 44728228545）：同名换内容后 302 落到新的 `untagger_<uuid>` 路径，
 新路径经 squid 拿到新内容 → 缓存键随内容变化，无旧副本污染。
 
-### 7. uv 安装 PyTorch 索引 A/B/C（test-squid 的 uv-torch-index = T4，opt-in）
+### 7. uv 安装序列重放 A/B/C/D/E（test-squid 的 uv-torch-index-full = T5，opt-in）
 
-opt-in job（`-f only=t4`，容器层）。vllm-ascend 的 uv 安装把 PyTorch 索引放进
-`UV_EXTRA_INDEX_URL`，uv 对每个依赖都到该索引查一次；新配置改用
-`UV_TORCH_BACKEND=cpu`；第三条臂 C 把该索引的 URL 换成上海交大镜像
-（`mirror.sjtu.edu.cn/pytorch-wheels/cpu/`，与官方同构、sha256 相同）。本作业在
-CANN 容器里用三套配置各做一次真实安装，确认装到的包一致、torch 系列仍来自
-PyTorch CPU 索引、新配置的查询只剩 PyTorch 生态包、换源后查询全部落在镜像且
-包集合与 A 相同（脚本 `test-squid/repro-uv-torch-index.sh`，用例编号 T4）。
-只想跑换源对比时用 `UV_TORCH_ARMS=AC`（默认 `ABC`）：
-
-```bash
-# 默认 amd64 runner
-gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
-  --ref main -f only=t4
-
-# aarch64（与 vllm-ascend 310P 作业同架构；标签须是已注入 squid 的 aarch64 runner）
-gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
-  --ref main -f only=t4 -f 'runner=["linux-aarch64-a2-1-gy006"]'
-```
-
-结果在 artifact `test-squid-uv-torch-index` 的 `uv-torch-index.tsv`（各项判定的
-数值：两次安装的退出码与耗时、包数、torch 系列版本、对 PyTorch 索引的查询数），
-以及 `A.freeze` / `B.freeze` / `C.freeze` / `*.pytorch-lookups` /
-`C.mirror-lookups` / `C.official-lookups` / `*.install.log`。判定见 `CASES.md` 的
-T4 一行。
-
-### 8. uv 安装序列重放 A/B/C（test-squid 的 uv-torch-index-full = T5，opt-in）
-
-opt-in job（`-f only=t5`，容器层，完整安装，40 分钟级）。T4 只装一份 23 项的
-简化清单；本作业重放 vllm-ascend 310P 作业真实的安装序列，臂有 A/B/C/D 四条（`UV_TORCH_ARMS` 选臂，默认 `ABCD`；C = A 的 extras 里多一个
-`https://pypi.org/simple`，D = C 但策略换 `unsafe-first-match`，两条对照臂用来量
-「加 pypi.org 有没有用」「是不是得靠策略」），脚本
+opt-in job（`-f only=t5`，容器层，完整安装，40 分钟级）。本作业重放
+vllm-ascend 310P 作业真实的安装序列，臂有 A/B/C/D/E 五条（`UV_TORCH_ARMS` 选臂，
+默认 `ABCDE`；C = A 的 extras 里多一个 `https://pypi.org/simple`，D = C 但策略换
+`unsafe-first-match`，E = A 把官方 PyTorch 索引换成上海交大镜像），脚本
 `test-squid/repro-uv-torch-index-full.sh`，用例编号 T5：
 
 ```bash
@@ -201,7 +174,8 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 `$GITHUB_WORKSPACE/uv-torch-full`）。结果在 artifact
 `test-squid-uv-torch-index-full` 的 `uv-torch-index-full.tsv`（每一步的退出码与耗时、
 包数、torch 系列版本、对 PyTorch 索引的查询数），以及 `A.freeze` / `B.freeze` /
-`C.freeze` / `D.freeze` / `*.pytorch-lookups` / `*.step*.log`。判定见 `CASES.md` 的 T5 一行。
+`C.freeze` / `D.freeze` / `E.freeze` / `*.pytorch-lookups` /
+`E.mirror-lookups` / `E.official-lookups` / `*.step*.log`。判定见 `CASES.md` 的 T5 一行。
 
 ## 二、前置条件（缺一不可）
 
@@ -286,7 +260,6 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `GitCode LFS store_id 缓存键` | opt-in（`lfs_store_id=1`）：两个 CDN 域各测一遍——**A. `lfs-cdn`**：两次 POST batch（同 oid）拿同路径、不同 `auth_key` 的下载 URL；**B. `file-cdn`**：同一 Release 资产两次访问，302 的 `Location` 路径相同、`auth_key` 不同（默认 `zhoucungen/gitcode-oauth` 的 `install.sh`）。每个域经 squid 各下载两次，断言 ① 两发 200 且内容 sha256 一致（LFS 还须 == pointer `oid`，证明签名没被拆坏）② 第二发响应 `Cache-Status`/`X-Cache-Lookup` 有 `hit`（决定性判据；第一发若已是命中说明对象被预热，仍能证明新签名复用既有缓存对象）③ 至少一发有 squid 痕迹，否则用例无效 ④ 负样本：非 CDN 域（默认 `pypi.org/simple/six/`）同 URL 二发 HIT、换 query 必须 MISS，证明 `store_id_access` 只放行两个 CDN 域。注意 squid 7.x 把 `TCP_REFRESH_UNMODIFIED` 也标成 `hit`，客户端无法硬区分真 `TCP_HIT`，`override-lastmod` 的收益需 access.log `HIER_NONE` 佐证。另有一致性阶段（同名/同路径换内容是否会被旧副本污染，因 refresh `min` 达 10080 分钟）：LFS 路径必须含 oid（内容寻址，不满足即判红）；file-cdn 同名资产在两个 release 下必须落在不同路径（`untagger_<uuid>`，相同只记 ⚠️）；再用伪造 `auth_key` 打已缓存路径，记录 HIT 是否会跳过签名校验（公开对象无影响，仅留档）。仓库 secret `CQ_GITCODE_TOKEN` 存在时会再做「同名替换」实证：建临时仓库/release → 上传 `probe.bin`（A）→ 经 squid 预热确认 HIT → 删附件同名重传（B）→ 再取 302 比路径；路径变了即「换内容必换键」，路径没变则代理/直连对照，代理供旧 A 而直连是新 B 判红（实证旧副本污染），结束删 release/自建仓库。file-cdn 单轮 `detail=mismatch` 会换新签名重试一轮，两轮都 MISS 才判红。前提不成立（无代理 / 域名在 NO_PROXY / 仓库无 LFS / batch 需鉴权 / 对象超上限 / 资产 URL 失效 / token 无写权限）记 SKIP。独立脚本 `repro-lfs-storeid.sh`，runner 层 only |
 | `容器层·*（CANN 镜像）` | 功能/并发/vllm/工具链/miss-p95/镜像构建/no_proxy×CA 矩阵七组在 `cann:9.0.0-a3-ubuntu22.04-py3.12` 容器里各跑一遍（多验 CA 信任路径 + 镜像内 gitconfig 形态）；容器层 job 用 needs 链串行（container hook 并发挂死竞态，issue #2） |
 | `容器层·dnf/yum（openEuler 24.03）` | R20：`swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/openeuler/openeuler:24.03` 里真实跑 `dnf makecache` + `dnf install tree` + `yum install jq`；首步 dnf 装 `git-core` 引导 checkout。这是套件里唯一覆盖 RHEL 系 CA 信任路径（anchors + `update-ca-trust`，不靠 CA env）的样本 |
-| `uv 安装 PyTorch 索引 A/B/C` | opt-in（`only=t4`，容器层）：vllm-ascend CI 的 uv 索引配置 A/B/C。同一份依赖清单（torch 系列取 vllm-ascend 的固定版本 + 20 个普通依赖）用现行配置（PyTorch 索引在 `UV_EXTRA_INDEX_URL` 里）、新配置（`UV_TORCH_BACKEND=cpu`）、换源（索引换成上海交大镜像）各装进一个独立 venv，断言三次安装的 freeze 一致、torch 系列为 `+cpu`、新配置对 PyTorch 索引的查询只剩 PyTorch 生态包、换源后查询全部落在镜像且包集合与 A 相同。独立脚本 `repro-uv-torch-index.sh`（`UV_TORCH_ARMS` 选臂，默认 `ABC`）；挂在容器链末尾，`always()` 保证只选本用例时照常执行 |
 | `uv 安装序列重放 A/B` | opt-in（`only=t5`，容器层）：重放 vllm-ascend 310P 作业的安装序列（vllm 源码安装 → 卸载 triton → uc-manager → requirements-dev.txt → mooncake → triton-ascend → vllm-ascend 构建 → 卸载 triton），现行配置与 `UV_TORCH_BACKEND=cpu` 各跑一遍，断言每一步退出码一致、freeze 逐行一致、torch 系列为 `+cpu`、新配置对 PyTorch 索引的查询只剩 PyTorch 生态包。独立脚本 `repro-uv-torch-index-full.sh`；挂在容器链末尾，`always()` 保证只选本用例时照常执行 |
 | `汇总` | 聚合全部 job 结果表到 GITHUB_STEP_SUMMARY |
 

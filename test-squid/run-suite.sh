@@ -19,9 +19,7 @@
 #                      2026-11-04 gy-006 checkout 事故；独立脚本 repro-gitcdn-unsynced-sha.sh）
 #       apt-byhash  —— apt by-hash 索引长缓存（内容寻址不可变对象，deny 内用
 #                      !by_hash 排除例外；chart 0.1.31 / PR #2746，META R24）
-#       uv-torch-index —— vllm-ascend CI 的 uv 索引配置 A/B：PyTorch 索引移出
-#                      UV_EXTRA_INDEX_URL、改用 UV_TORCH_BACKEND=cpu 后，真实安装
-#                      结果是否一致且少查 PyTorch 索引（T4，repro-uv-torch-index.sh）
+#       #                      UV_EXTRA_INDEX_URL、改用 UV_TORCH_BACKEND=cpu 后，真实安装
 #       uv-torch-index-full —— 重放 vllm-ascend 310P 作业的完整安装序列，两套配置
 #                      各跑一遍（T5，repro-uv-torch-index-full.sh；容器层）
 #
@@ -2200,16 +2198,6 @@ elif [ "$MODE" = "apt-byhash" ]; then
     run_timed apt-byhash-immut    "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" immutable
     run_timed apt-byhash-hit      "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" byhash
     run_timed apt-byhash-mutable  "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" mutable
-elif [ "$MODE" = "uv-torch-index" ]; then
-    # T4：vllm-ascend CI 的 uv 索引配置 A/B（真实安装，经 runner 注入的 squid）。
-    # 现行配置把 PyTorch 索引放进 UV_EXTRA_INDEX_URL，uv 对每个依赖都到该索引
-    # 查一次；新配置 UV_TORCH_BACKEND=cpu 只对 PyTorch 生态包使用该索引。
-    # 判定：两次安装结果一致 + torch 系列为 +cpu + 新配置对该索引的查询只剩
-    # PyTorch 生态包（test-squid/repro-uv-torch-index.sh；容器层）
-    run_timed env-snapshot      "$LAYER" env-snapshot
-    run_timed meta-trace        "$LAYER" meta-trace
-    [ "$LAYER" = "container" ] && run_timed ca-trust "$LAYER" ca-trust
-    run_timed uv-torch-index-ab "$LAYER" env RESULTS="$RESULTS_DIR/uv-torch-index" bash "$SCRIPT_DIR/repro-uv-torch-index.sh"
 elif [ "$MODE" = "uv-torch-index-full" ]; then
     # T5：重放 vllm-ascend 310P 作业的安装序列（vllm 源码安装 → requirements-dev
     # → mooncake → triton-ascend → vllm-ascend 构建 → 卸载 triton），现行配置与
@@ -2230,7 +2218,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | uv-torch-index | uv-torch-index-full）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | uv-torch-index-full）" >&2
     exit 2
 fi
 

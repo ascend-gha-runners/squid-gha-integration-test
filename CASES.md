@@ -87,7 +87,6 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
-| T4 | vllm-ascend CI 的 uv 索引配置换成 `UV_TORCH_BACKEND=cpu` 后装到的包是否一致、是否少查 PyTorch 索引；PyTorch 索引换上海交大镜像后是否等价 | `run-suite.sh --mode uv-torch-index --container` | test-squid / uv-torch-index | `only=t4` | A/B/C 三次安装的 freeze 一致；torch 系列为 +cpu；新配置对 PyTorch 索引只剩生态包查询；C 全部查询落在镜像、官方索引 0 次且包集合与 A 相同 |
 | T5 | 同 T4，但重放 vllm-ascend 310P 作业的完整安装序列（含 vllm 源码安装与 vllm-ascend 构建） | `run-suite.sh --mode uv-torch-index-full --container` | test-squid / uv-torch-index-full | `only=t5` | 每一步退出码一致；两次 freeze 逐行一致；torch 系列为 +cpu；新配置对 PyTorch 索引只剩生态包查询 |
 | G1 | git-cdn 是否跟得上上游最新 commit | `repro-gitcdn-latest.sh` | test-gitcdn / gitcdn-latest | `latest=1` 或定时 | 逐仓库 HEAD 可达且未落后 |
 | G2 | gitcode clone 性能（容器层） | `gitcode-clone-bench.sh` | test-gitcode-clone / clone-bench | 默认 | 两次 clone 全绿 + 缓存收益 |
@@ -491,54 +490,9 @@ RESULTS=/tmp/apt-byhash bash test-squid/repro-apt-byhash.sh byhash
 RESULTS=/tmp/apt-byhash bash test-squid/repro-apt-byhash.sh mutable
 ```
 
-### uv-torch-index 组（uv 安装 PyTorch 索引 A/B，容器层 opt-in）
-
-背景（[squid-gha-integration-test#45](https://github.com/ascend-gha-runners/squid-gha-integration-test/issues/45)、
-[vllm-ascend#25415](https://github.com/vllm-project/vllm-ascend/pull/25415)）：vllm-ascend 的
-uv 安装步骤把 `download.pytorch.org/whl/cpu/` 放进 `UV_EXTRA_INDEX_URL`。uv 对每个
-依赖都到每个索引查一次，而该索引只承载 torch 系列，其余包一律回 403：解析 vllm 的
-CPU 依赖发 149 次查询、vllm-ascend `requirements-dev.txt` 发 225 次。每次查询是一个
-独立的跨境请求，gy-003 的 310P 日测多次在安装步骤超时。新配置把该索引移出
-`UV_EXTRA_INDEX_URL`，改用 `UV_TORCH_BACKEND=cpu`（uv pip 接口的开关，只对 PyTorch
-生态包使用 PyTorch CPU 索引）。本组用真实安装确认「装到的包不变」。
-
-第三条臂 C（换源）：除 PyTorch 索引的 URL 之外与 A 完全相同——把
-`https://download.pytorch.org/whl/cpu/` 换成 `https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/`
-（上海交大镜像）。该镜像与官方同构：113 个包逐条一致、wheel 的 sha256 相同、带
-PEP 658 metadata、nightly 同路径、`cache-control max-age=300`，wheel 301 到交大
-对象存储。用来验证「只改一行 URL」这一最小改动能否直接落地。
-
-触发（仅 workflow_dispatch；默认 runner 为 amd64，换 aarch64 用已注入 squid 的
-aarch64 runner 标签）：
-
-```bash
-gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
-  --ref main -f only=t4
-gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
-  --ref main -f only=t4 -f 'runner=["linux-aarch64-a2-1-gy006"]'
-```
-
-| 阶段 | 场景 | 判定 |
-|---|---|---|
-| `uv-torch-index-ab` | 同一份依赖清单（`torch==2.13.0`、`torchvision==0.28.0`、`torchaudio==2.11.0`，即 vllm-ascend `requirements.txt` 的固定版本，另加 20 个普通依赖）在 CANN 容器里用三套 uv 配置各装进一个独立 venv，关闭 uv 缓存。A 为现行配置（`UV_EXTRA_INDEX_URL` 含 PyTorch 索引 + `unsafe-best-match`），B 为新配置（不含 PyTorch 索引 + `UV_TORCH_BACKEND=cpu`），C 为换源（`UV_EXTRA_INDEX_URL` 里把 PyTorch 索引换成上海交大镜像，其余同 A）。三次安装都经 runner 注入的 squid | ① 每个臂安装 rc=0；② 各臂的 `uv pip freeze` 与 A 逐行一致；③ 各臂的 torch / torchvision / torchaudio 都是 `+cpu` 版本；④ 各臂的 venv 能 import torch，且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询（取自 `uv pip install -v` 日志）只剩 torch / torchvision / torchaudio / torchcodec / triton；⑥ C 一次都没查 `download.pytorch.org`，查询全部落在 `mirror.sjtu.edu.cn`，且查询的包集合与 A 相同。任一不满足 = **FAIL**；无代理、装不上 uv = SKIP。⑤ 以 A 的查询数自检统计方法：A 没查出明显更多的包时 ⑤ 不判定，不给绿 |
-
-说明：本组与 squid 配置无关，守的是客户端侧的索引配置；放在本套件是因为它必须经
-真实 squid 出网，并且查询数只能在真实安装里量。耗时 A、B、C 只留档：B 在 A 之后安装，
-torch wheel 可能已被 squid 缓存，耗时差不能当作配置收益；C 的 wheel 来自交大对象存储
-（与 A/B 的 R2 URL 不同，缓存键不同），它的耗时是冷缓存下的真实值，但同样不作判据。
-只想跑换源对比时 `UV_TORCH_ARMS=AC`（默认 `ABC`），结果与证据在
-`C.mirror-lookups` / `C.official-lookups` / `C.freeze` / `C.install.log`。
-
-本地冒烟（无代理时直接 SKIP，只验脚本逻辑）：
-
-```bash
-RESULTS=/tmp/uv-torch-index bash test-squid/repro-uv-torch-index.sh
-```
-
 ### uv-torch-index-full 组（重放 vllm-ascend 310P 安装序列，容器层 opt-in）
 
-背景同 T4。T4 用一份 23 项的简化清单验证「装到的包不变」；本组重放 310P 作业真实
-的安装序列，确认换配置后整条链路的每一步都成立。臂同样有 A/B/C 三条，`UV_TORCH_ARMS` 选臂，默认 `ABC`。
+本组重放 vllm-ascend 310P 作业真实的安装序列，确认换配置后整条链路的每一步都成立。臂同样有 A/B/C 三条，`UV_TORCH_ARMS` 选臂，默认 `ABC`。
 C 与 A 只差一处：`UV_EXTRA_INDEX_URL` 里多一个 `https://pypi.org/simple`
 （A 里 pypi.org 只是 uv 的隐式默认索引），策略、默认索引、无约束都与 A 相同。
 D 与 C 只差一处：`UV_INDEX_STRATEGY` 换成 `unsafe-first-match`（命中即停、必要时
