@@ -225,7 +225,11 @@ run_config() {
     run_step 7 vllm-ascend-build       "$adir" uv  "COMPILE_CUSTOM_KERNELS=0"   -e .
     run_step 8 pip-uninstall-tritons   "$adir" pip ""                          uninstall -y triton-ascend triton
 
-    uv pip freeze --no-cache --python "$venv/bin/python" 2>/dev/null | sort >"$RESULTS/$name.freeze"
+    # 每臂用的是自己的源码副本（.../vllm-A、.../vllm-ascend-A），editable 安装会让
+    # freeze 里带上臂名后缀；比对前先归一，否则②永远差 4 行（纯路径噪声）
+    uv pip freeze --no-cache --python "$venv/bin/python" 2>/dev/null \
+        | sed -e "s#/vllm-ascend-$name#/vllm-ascend#g" -e "s#/vllm-$name#/vllm#g" \
+        | sort >"$RESULTS/$name.freeze"
     rec "${name}_packages" "$(wc -l < "$RESULTS/$name.freeze")"
     "$venv/bin/python" -c 'import torch, torchvision, torchaudio; print(torch.__version__, torchvision.__version__, torchaudio.__version__, torch.version.cuda)' \
         >"$RESULTS/$name.import.txt" 2>&1
