@@ -186,9 +186,10 @@ T4 一行。
 ### 8. uv 安装序列重放 A/B/C（test-squid 的 uv-torch-index-full = T5，opt-in）
 
 opt-in job（`-f only=t5`，容器层，完整安装，40 分钟级）。T4 只装一份 23 项的
-简化清单；本作业重放 vllm-ascend 310P 作业真实的安装序列，臂同 T4（A 现行 /
-B `UV_TORCH_BACKEND=cpu` / C 换源到上海交大镜像，`UV_TORCH_ARMS` 选臂，默认
-`ABC`），脚本 `test-squid/repro-uv-torch-index-full.sh`，用例编号 T5：
+简化清单；本作业重放 vllm-ascend 310P 作业真实的安装序列，臂有 A/B/C 三条（`UV_TORCH_ARMS` 选臂，默认 `ABC`；
+C 不只换源，还把 pypi.org 放进 extras、PyTorch 镜像当默认索引 + `unsafe-first-match`
++ `+cpu` 约束，让无意义的 PyTorch 索引查询不再发生），脚本
+`test-squid/repro-uv-torch-index-full.sh`，用例编号 T5：
 
 ```bash
 gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \

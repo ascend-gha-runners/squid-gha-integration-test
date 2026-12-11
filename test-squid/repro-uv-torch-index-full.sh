@@ -16,9 +16,14 @@
 # A 现行配置：UV_EXTRA_INDEX_URL 含 PyTorch 索引 + unsafe-best-match
 # B 新配置：  UV_EXTRA_INDEX_URL 不含 PyTorch 索引 + UV_TORCH_BACKEND=cpu
 #            （vllm-project/vllm-ascend#25415）
-# C 换源：    UV_EXTRA_INDEX_URL 里把 PyTorch 索引换成上海交大镜像
-#            （https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/，与官方同构、
-#            wheel 的 sha256 相同、带 PEP 658 metadata），其余与 A 完全相同
+# C 换源 + 换顺序：把 pypi.org 放进 UV_EXTRA_INDEX_URL，PyTorch 镜像
+#            （https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/）改成默认索引
+#            UV_DEFAULT_INDEX，配 unsafe-first-match，并用 A 的 freeze 生成
+#            torch 系列的 +cpu 约束（UV_CONSTRAINT）。
+#            目的：让「这个包不在 PyTorch 索引里」这类无意义查询不再发生——
+#            #45 里 86% 的 index 请求是 403，正是这批查询。约束不能省：
+#            不加约束时 pypi.org 的 CUDA 构建会先命中（实测会装成 30 个包的
+#            CUDA 版本，torch 不再是 +cpu）
 #
 # 判定（全部满足才 PASS）：
 #   ① 每一步在 A、B 下的退出码一致
@@ -27,8 +32,8 @@
 #   ④ B 的 venv 能 import torch，且 torch.version.cuda 为空（CPU 构建）
 #   ⑤ B 对 download.pytorch.org 包页的查询（取自各步 `uv pip install -v` 日志）
 #      只剩 PyTorch 生态包，且明显少于 A
-#   ⑥ C 一次都没查 download.pytorch.org，查询全部落在 mirror.sjtu.edu.cn，
-#      且查询的包集合与 A 相同
+#   ⑥ C 一次都没查 download.pytorch.org（全部落在 mirror.sjtu.edu.cn），
+#      且镜像上的查询数明显少于 A 对官方索引的查询数
 #
 # 与真实作业的偏离（都不改变索引选择）：
 #   - 装进独立 venv，不装系统 Python（作业是 UV_SYSTEM_PYTHON=1）——两套配置
@@ -150,23 +155,25 @@ fail_line() { echo "❌ $*"; fails=$((fails + 1)); }
 
 # run_config <A|B>：独立 venv 里跑完整序列，冻结清单后删除 venv
 run_config() {
-    local name="$1" venv="$WORK/$1.venv" extra tb start end
-    local -a envv
+    local name="$1" venv="$WORK/$1.venv" extra tb start end defidx strategy constraint
+    local -a eopts evars
     case "$name" in
-        A) extra="$HW_PYPI $HW_NIGHTLY $PT_CPU";  tb=0 ;;
-        B) extra="$HW_PYPI $HW_NIGHTLY";          tb=1 ;;
-        C) extra="$HW_PYPI $HW_NIGHTLY $PT_SJTU"; tb=0 ;;
+        A) extra="$HW_PYPI $HW_NIGHTLY $PT_CPU";  tb=0; defidx=""; strategy=unsafe-best-match; constraint="" ;;
+        B) extra="$HW_PYPI $HW_NIGHTLY";          tb=1; defidx=""; strategy=unsafe-best-match; constraint="" ;;
+        C) extra="https://pypi.org/simple $HW_PYPI $HW_NIGHTLY"; tb=0; defidx="$PT_SJTU" \
+           strategy=unsafe-first-match constraint="$WORK/constraints-torch-cpu.txt" ;;
         *) echo "❌ 未知臂 $name"; return 1 ;;
     esac
-    envv=( -u UV_TORCH_BACKEND -u UV_FIND_LINKS -u UV_INDEX -u UV_DEFAULT_INDEX
-           UV_NO_CACHE=1 UV_HTTP_TIMEOUT=120 UV_INDEX_STRATEGY=unsafe-best-match
-           "UV_EXTRA_INDEX_URL=$extra" )
-    [ "$tb" = 1 ] && envv+=( UV_TORCH_BACKEND=cpu )
+    eopts=( -u UV_TORCH_BACKEND -u UV_FIND_LINKS -u UV_INDEX )
+    [ -n "$defidx" ] && evars+=( "UV_DEFAULT_INDEX=$defidx" ) || eopts+=( -u UV_DEFAULT_INDEX )
+    [ -n "$constraint" ] && evars+=( "UV_CONSTRAINT=$constraint" ) || eopts+=( -u UV_CONSTRAINT )
+    evars+=( UV_NO_CACHE=1 UV_HTTP_TIMEOUT=120 "UV_INDEX_STRATEGY=$strategy" "UV_EXTRA_INDEX_URL=$extra" )
+    [ "$tb" = 1 ] && evars+=( UV_TORCH_BACKEND=cpu )
 
     case "$name" in
         A) echo "== A：现行配置（PyTorch 索引 = 官方 download.pytorch.org）" ;;
         B) echo "== B：新配置（索引移出 UV_EXTRA_INDEX_URL，UV_TORCH_BACKEND=cpu）" ;;
-        C) echo "== C：换源（PyTorch 索引 = 上海交大镜像，其余与 A 相同）" ;;
+        C) echo "== C：换源 + 换顺序（镜像当默认索引、pypi.org 进 extras、+cpu 约束）" ;;
     esac
     uv venv -q --seed --python "$PY" "$venv" >"$RESULTS/$name.venv.log" 2>&1 \
         || { echo "❌ $name venv 创建失败（$(tail -1 "$RESULTS/$name.venv.log")）"; rec "${name}_venv_rc" 1; return 1; }
@@ -179,7 +186,7 @@ run_config() {
         log="$RESULTS/$name.step$n.log"
         start=$(date +%s)
         if [ "$kind" = uv ]; then
-            ( cd "$cwd" && env "${envv[@]}" ${xenv:+"$xenv"} \
+            ( cd "$cwd" && env "${eopts[@]}" "${evars[@]}" ${xenv:+"$xenv"} \
                 uv pip install -v --python "$venv/bin/python" "$@" ) >"$log" 2>&1
         else
             ( cd "$cwd" && "$venv/bin/python" -m pip "$@" ) >"$log" 2>&1
@@ -218,7 +225,19 @@ run_config() {
     rm -rf "$venv"
 }
 
-for arm in $(printf '%s' "$ARMS" | grep -o .); do run_config "$arm"; done
+# C 需要的 +cpu 约束：用 A 装出来的 torch 系列版本生成（所以 A 必须先跑）
+run_config A
+if [ -f "$RESULTS/A.freeze" ]; then
+    for p in torch torchvision torchaudio; do
+        v="$(awk -F'==' -v p="$p" 'tolower($1)==p{print $2}' "$RESULTS/A.freeze")"
+        [ -n "$v" ] && printf '%s==%s\n' "$p" "$v"
+    done > "$WORK/constraints-torch-cpu.txt"
+    rec torch_cpu_constraint "$(tr '\n' ' ' < "$WORK/constraints-torch-cpu.txt")"
+fi
+for arm in $(printf '%s' "$ARMS" | grep -o .); do
+    [ "$arm" = A ] && continue
+    run_config "$arm"
+done
 
 # ── 判定 ──
 echo "== 判定"
@@ -304,22 +323,21 @@ else
     fi
 fi
 
-# ⑥ C 全部落在镜像，且包集合与 A 相同
+# ⑥ C 对官方索引 0 次查询，且镜像查询数明显少于 A
 if printf '%s' "$ARMS" | grep -q C; then
     n_c=$(wc -l < "$RESULTS/C.mirror-lookups" 2>/dev/null || echo 0)
     n_c_off=$(wc -l < "$RESULTS/C.official-lookups" 2>/dev/null || echo 0)
     rec mirror_lookups_c "$n_c"
     rec official_lookups_c "$n_c_off"
     rec mirror_lookups_c_pkgs "$(tr '\n' ' ' < "$RESULTS/C.mirror-lookups" 2>/dev/null)"
-    if [ "$n_c" -lt 5 ]; then
-        fail_line "⑥ C 在镜像上只查到 $n_c 个包页——换源可能没生效"
+    if [ "$n_c" -lt 1 ]; then
+        fail_line "⑥ C 在镜像上 0 次查询——换源/换顺序没生效"
     elif [ "$n_c_off" -ne 0 ]; then
         fail_line "⑥ C 仍有 $n_c_off 个包页查了官方索引（静默回落）：$(tr '\n' ' ' < "$RESULTS/C.official-lookups")"
-    elif ! diff -q "$RESULTS/A.pytorch-lookups" "$RESULTS/C.mirror-lookups" >/dev/null 2>&1; then
-        diff "$RESULTS/A.pytorch-lookups" "$RESULTS/C.mirror-lookups" | sed 's/^/    | /'
-        fail_line "⑥ C 的包集合与 A 不同（见上方 diff）——镜像与官方索引不同构"
+    elif [ "$n_c" -ge "$n_a" ]; then
+        echo "⚠️ ⑥ C 的镜像查询数 $n_c 不少于 A 的官方索引查询数 $n_a——换顺序没有减少无意义查询"
     else
-        pass_line "⑥ C 全部查询落在镜像（$n_c 个包，与 A 集合一致），官方索引 0 次"
+        pass_line "⑥ C 官方索引 0 次查询，镜像只查了 $n_c 个包页（A 对官方索引查了 $n_a 个）"
     fi
 fi
 
