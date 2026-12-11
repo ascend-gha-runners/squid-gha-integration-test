@@ -138,10 +138,6 @@ on:
         description: '同名资产的另一个 release（空=默认 v0.0.2；证明换内容必换路径）'
         required: false
         default: ''
-      uv_torch_arms:
-        description: 'T5 的臂（A/B/C/D/E 组合，默认 ABCDE；循环采样时用 AB）'
-        required: false
-        default: 'ABCDE'
       lfs_storeid_consistency_repo:
         description: '同名替换实验用仓库（空=token 用户名下 squid-storeid-consistency，自动创建/删除）'
         required: false
@@ -800,7 +796,8 @@ jobs:
 
       - name: 运行 uv 安装序列重放（容器层）
         env:
-          UV_TORCH_ARMS: ${{ inputs.uv_torch_arms || 'ABCDE' }}
+          # 臂选择走仓库变量（workflow_dispatch 的 input 上限是 25，已满；空=脚本默认 ABCDE）
+          UV_TORCH_ARMS: ${{ vars.UV_TORCH_ARMS }}
         run: bash test-squid/run-suite.sh --mode uv-torch-index-full --container
 
       - name: 上传结果
