@@ -97,7 +97,10 @@ else
 fi
 
 # --- A2 wheel：按客户端规则解析 href 后必须可取 ------------------------------
-anchor="$(grep -o '<a [^>]*href="[^"]*"[^>]*>' "$TMP/b1" | grep -v '\.asc' | head -1)"
+# 优先选带 data-dist-info-metadata 的 anchor（才有 PEP 658 metadata 可验）；
+# 页面里还有 torch 0.1 这类远古 wheel，没有 metadata，不能拿来当样本
+anchor="$(grep -o '<a [^>]*href="[^"]*"[^>]*>' "$TMP/b1" | grep 'data-dist-info-metadata' | grep -v '\.asc' | head -1)"
+[ -n "$anchor" ] || anchor="$(grep -o '<a [^>]*href="[^"]*"[^>]*>' "$TMP/b1" | grep -v '\.asc' | head -1)"
 href="$(printf '%s' "$anchor" | sed -n 's/.*href="\([^"]*\)".*/\1/p')"
 href="${href%%#*}"
 case "$href" in
