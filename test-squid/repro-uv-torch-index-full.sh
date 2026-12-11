@@ -143,7 +143,7 @@ clone_at() {
 }
 echo "== 克隆 vllm / vllm-ascend"
 clone_at https://github.com/vllm-project/vllm "$VLLM_SHA" "$WORK/vllm" || { rec verdict SKIP:clone-failed; exit 2; }
-clone_at https://github.com/vllm-project/vllm-ascend "$VLLM_ASCEND_SHA" "$adir" || { rec verdict SKIP:clone-failed; exit 2; }
+clone_at https://github.com/vllm-project/vllm-ascend "$VLLM_ASCEND_SHA" "$WORK/vllm-ascend" || { rec verdict SKIP:clone-failed; exit 2; }
 
 # lookups <索引域名正则> <索引路径前缀> <日志…>：该索引上被查过的包页，去重排序
 lookups() {
@@ -165,7 +165,7 @@ run_config() {
     # 否则 A 失败会污染 B/E，稳定性统计就失真
     local vdir="$WORK/vllm-$name" adir="$WORK/vllm-ascend-$name"
     rm -rf "$vdir" "$adir"
-    cp -a "$WORK/vllm" "$vdir" 2>/dev/null && cp -a "$adir" "$adir" 2>/dev/null \
+    cp -a "$WORK/vllm" "$vdir" 2>/dev/null && cp -a "$WORK/vllm-ascend" "$adir" 2>/dev/null \
         || { echo "❌ $name 源码副本失败"; rec "${name}_venv_rc" 1; return 1; }
     local -a eopts evars
     case "$name" in
