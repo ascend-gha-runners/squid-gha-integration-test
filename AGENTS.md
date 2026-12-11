@@ -187,8 +187,9 @@ T4 一行。
 
 opt-in job（`-f only=t5`，容器层，完整安装，40 分钟级）。T4 只装一份 23 项的
 简化清单；本作业重放 vllm-ascend 310P 作业真实的安装序列，臂有 A/B/C 三条（`UV_TORCH_ARMS` 选臂，默认 `ABC`；
-C 与 A 只差一处：`UV_EXTRA_INDEX_URL` 多一个 `https://pypi.org/simple`，用来量
-「把 pypi.org 显式放进 extras 能不能让 PyTorch 索引少被无意义查询」），脚本
+臂有 A/B/C/D 四条（`UV_TORCH_ARMS` 选臂，默认 `ABCD`；C = A 的 extras 里多一个
+`https://pypi.org/simple`，D = C 但策略换 `unsafe-first-match`，两条对照臂用来量
+「加 pypi.org 有没有用」「是不是得靠策略」），脚本
 `test-squid/repro-uv-torch-index-full.sh`，用例编号 T5：
 
 ```bash
@@ -201,7 +202,7 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 `$GITHUB_WORKSPACE/uv-torch-full`）。结果在 artifact
 `test-squid-uv-torch-index-full` 的 `uv-torch-index-full.tsv`（每一步的退出码与耗时、
 包数、torch 系列版本、对 PyTorch 索引的查询数），以及 `A.freeze` / `B.freeze` /
-`C.freeze` / `*.pytorch-lookups` / `*.step*.log`。判定见 `CASES.md` 的 T5 一行。
+`C.freeze` / `D.freeze` / `*.pytorch-lookups` / `*.step*.log`。判定见 `CASES.md` 的 T5 一行。
 
 ## 二、前置条件（缺一不可）
 

@@ -541,7 +541,8 @@ RESULTS=/tmp/uv-torch-index bash test-squid/repro-uv-torch-index.sh
 的安装序列，确认换配置后整条链路的每一步都成立。臂同样有 A/B/C 三条，`UV_TORCH_ARMS` 选臂，默认 `ABC`。
 C 与 A 只差一处：`UV_EXTRA_INDEX_URL` 里多一个 `https://pypi.org/simple`
 （A 里 pypi.org 只是 uv 的隐式默认索引），策略、默认索引、无约束都与 A 相同。
-用来量「把 pypi.org 显式放进 extras 能不能让 PyTorch 索引少被无意义查询」。序列取自 `_selected_tests.yaml`
+D 与 C 只差一处：`UV_INDEX_STRATEGY` 换成 `unsafe-first-match`（命中即停、必要时
+才跨索引回退）。两条对照臂分别回答「加 pypi.org 有没有用」和「是不是得靠策略」。序列取自 `_selected_tests.yaml`
 （`npu_type=310p`）与成功作业 146600498076 的日志：
 
 ```
@@ -564,7 +565,7 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 
 | 阶段 | 场景 | 判定 |
 |---|---|---|
-| `uv-torch-index-full-ab` | 克隆 vllm（`VLLM_SHA`，默认事故 run 的 `65ada0c`）与 vllm-ascend（`VLLM_ASCEND_SHA`，默认 `530e913b`），在 CANN 容器里用现行配置（A）、新配置（B）、换源（C：PyTorch 索引换成上海交大镜像）各跑一遍上面的序列，各装进一个独立 venv，跑完即删 venv。每次都经 runner 注入的 squid | ① 每一步在各臂下的退出码一致；② 各臂的 `uv pip freeze` 与 A 逐行一致且非空；③ 各臂的 torch / torchvision / torchaudio 为 `+cpu`；④ 各臂的 venv 能 import torch 且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询只剩 PyTorch 生态包且明显少于 A；⑥ 对照数据：C 对 PyTorch 索引的查询数是否少于 A（少于 = 有效；不少于只记录 ⚠️，不判红）。任一不满足 = **FAIL**；无代理、装不上 uv、克隆失败 = SKIP。某一步在各臂下都失败时只记录（与索引配置无关的环境问题），不单独判红 |
+| `uv-torch-index-full-ab` | 克隆 vllm（`VLLM_SHA`，默认事故 run 的 `65ada0c`）与 vllm-ascend（`VLLM_ASCEND_SHA`，默认 `530e913b`），在 CANN 容器里用现行配置（A）、新配置（B）、换源（C：PyTorch 索引换成上海交大镜像）各跑一遍上面的序列，各装进一个独立 venv，跑完即删 venv。每次都经 runner 注入的 squid | ① 每一步在各臂下的退出码一致；② 各臂的 `uv pip freeze` 与 A 逐行一致且非空；③ 各臂的 torch / torchvision / torchaudio 为 `+cpu`；④ 各臂的 venv 能 import torch 且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询只剩 PyTorch 生态包且明显少于 A；⑥ 对照数据：C、D 对 PyTorch 索引的查询数是否少于 A（少于 = ✅；不少于记 ⚠️，不判红）。任一不满足 = **FAIL**；无代理、装不上 uv、克隆失败 = SKIP。某一步在各臂下都失败时只记录（与索引配置无关的环境问题），不单独判红 |
 
 与真实作业的偏离（都不改变索引选择）：装进独立 venv 而非系统 Python；不拉
 vllm-ascend 子模块（内核不编译）；走 csrc 缓存命中的分支（成功作业走的也是这一支，

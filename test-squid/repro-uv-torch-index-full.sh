@@ -20,6 +20,9 @@
 #            策略（unsafe-best-match）、默认索引（未设=pypi.org）、无约束，
 #            与 A 完全一致。验证「把 pypi.org 显式放进 extras 能不能让 PyTorch
 #            索引少被无意义查询」——A 里 pypi.org 只是 uv 的隐式默认索引
+# D 加源+换策略：与 C 完全相同的 extras，但 UV_INDEX_STRATEGY 换成
+#            unsafe-first-match（命中即停、必要时才跨索引回退）。与 C 只差这一个
+#            变量，用来验证「少查 PyTorch 索引」是不是靠策略而不是靠加源
 #
 # 判定（全部满足才 PASS）：
 #   ① 每一步在 A、B 下的退出码一致
@@ -28,8 +31,8 @@
 #   ④ B 的 venv 能 import torch，且 torch.version.cuda 为空（CPU 构建）
 #   ⑤ B 对 download.pytorch.org 包页的查询（取自各步 `uv pip install -v` 日志）
 #      只剩 PyTorch 生态包，且明显少于 A
-#   ⑥ 对照数据：C 对 PyTorch 索引的查询数是否比 A 少（少了说明加 pypi.org 有用；
-#      没少只记录，不判红——这是配置对比，不是回归门）
+#   ⑥ 对照数据：C、D 对 PyTorch 索引的查询数是否比 A 少（只记录，不判红——
+#      这是配置对比，不是回归门）
 #
 # 与真实作业的偏离（都不改变索引选择）：
 #   - 装进独立 venv，不装系统 Python（作业是 UV_SYSTEM_PYTHON=1）——两套配置
@@ -61,7 +64,7 @@ HW_NIGHTLY="https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
 PT_CPU="https://download.pytorch.org/whl/cpu/"
 PT_HOST='download\.pytorch\.org'
 PT_PATH='whl/cpu'
-ARMS="${UV_TORCH_ARMS:-ABC}"
+ARMS="${UV_TORCH_ARMS:-ABCD}"
 # UV_TORCH_BACKEND 只对 PyTorch 生态包使用 PyTorch 索引，B 允许查询的包以此为准
 PT_FAMILY=" torch torchvision torchaudio torchcodec triton triton-ascend "
 VLLM_SHA="${VLLM_SHA:-65ada0c40e18d1100deee9c3deb351326a309e82}"
@@ -155,6 +158,8 @@ run_config() {
         B) extra="$HW_PYPI $HW_NIGHTLY";          tb=1; defidx=""; strategy=unsafe-best-match; constraint="" ;;
         C) extra="https://pypi.org/simple $HW_PYPI $HW_NIGHTLY $PT_CPU"; tb=0; defidx="" \
            strategy=unsafe-best-match constraint="" ;;
+        D) extra="https://pypi.org/simple $HW_PYPI $HW_NIGHTLY $PT_CPU"; tb=0; defidx="" \
+           strategy=unsafe-first-match constraint="" ;;
         *) echo "❌ 未知臂 $name"; return 1 ;;
     esac
     eopts=( -u UV_TORCH_BACKEND -u UV_FIND_LINKS -u UV_INDEX )
@@ -166,7 +171,8 @@ run_config() {
     case "$name" in
         A) echo "== A：现行配置（PyTorch 索引 = 官方 download.pytorch.org）" ;;
         B) echo "== B：新配置（索引移出 UV_EXTRA_INDEX_URL，UV_TORCH_BACKEND=cpu）" ;;
-        C) echo "== C：A + pypi.org 进 UV_EXTRA_INDEX_URL" ;;
+        C) echo "== C：A + pypi.org 进 UV_EXTRA_INDEX_URL（unsafe-best-match）" ;;
+        D) echo "== D：同 C，但 UV_INDEX_STRATEGY=unsafe-first-match" ;;
     esac
     uv venv -q --seed --python "$PY" "$venv" >"$RESULTS/$name.venv.log" 2>&1 \
         || { echo "❌ $name venv 创建失败（$(tail -1 "$RESULTS/$name.venv.log")）"; rec "${name}_venv_rc" 1; return 1; }
@@ -208,8 +214,6 @@ run_config() {
     rec "${name}_import_rc" "$?"
     rec "${name}_import" "$(tail -2 "$RESULTS/$name.import.txt" | tr '\n' ' ' | cut -c1-200)"
     case "$name" in
-        C) lookups "$PT_HOST" "$PT_PATH" "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
-           rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")" ;;
         *) lookups "$PT_HOST" "$PT_PATH" "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
            rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")" ;;
     esac
@@ -303,17 +307,18 @@ else
     fi
 fi
 
-# ⑥ 对照：C 的 PyTorch 索引查询数 vs A（配置对比，不判红）
-if printf '%s' "$ARMS" | grep -q C; then
-    n_c=$(wc -l < "$RESULTS/C.pytorch-lookups" 2>/dev/null || echo 0)
-    rec pytorch_lookups_c "$n_c"
-    rec pytorch_lookups_c_pkgs "$(tr '\n' ' ' < "$RESULTS/C.pytorch-lookups" 2>/dev/null)"
-    if [ "$n_c" -lt "$n_a" ]; then
-        pass_line "⑥ C 对 PyTorch 索引只查了 $n_c 个包页（A：$n_a 个）——加 pypi.org 有效"
+# ⑥ 对照：C、D 的 PyTorch 索引查询数 vs A（配置对比，不判红）
+for arm in C D; do
+    printf '%s' "$ARMS" | grep -q "$arm" || continue
+    n_x=$(wc -l < "$RESULTS/$arm.pytorch-lookups" 2>/dev/null || echo 0)
+    rec "pytorch_lookups_$arm" "$n_x"
+    rec "pytorch_lookups_${arm}_pkgs" "$(tr '\n' ' ' < "$RESULTS/$arm.pytorch-lookups" 2>/dev/null)"
+    if [ "$n_x" -lt "$n_a" ]; then
+        pass_line "⑥ $arm 对 PyTorch 索引只查了 $n_x 个包页（A：$n_a 个）"
     else
-        echo "⚠️ ⑥ C 对 PyTorch 索引查了 $n_c 个包页（A：$n_a 个）——加 pypi.org 没有减少查询"
+        echo "⚠️ ⑥ $arm 对 PyTorch 索引查了 $n_x 个包页（A：$n_a 个）——没有减少"
     fi
-fi
+done
 
 echo "== 证据（$RESULTS）"
 for arm in $ARMS_RUN; do
@@ -321,7 +326,10 @@ for arm in $ARMS_RUN; do
 done
 echo "A 查询的 PyTorch 索引包页（$n_a）：$(tr '\n' ' ' < "$RESULTS/A.pytorch-lookups")"
 echo "B 查询的 PyTorch 索引包页（$n_b）：$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
-[ -f "$RESULTS/C.pytorch-lookups" ] && echo "C 查询的 PyTorch 索引包页（$(wc -l < "$RESULTS/C.pytorch-lookups")）：$(tr '\n' ' ' < "$RESULTS/C.pytorch-lookups")"
+for arm in C D; do
+    [ -f "$RESULTS/$arm.pytorch-lookups" ] && \
+        echo "$arm 查询的 PyTorch 索引包页（$(wc -l < "$RESULTS/$arm.pytorch-lookups")）：$(tr '\n' ' ' < "$RESULTS/$arm.pytorch-lookups")"
+done
 
 if [ "$fails" -eq 0 ]; then
     rec verdict PASS
