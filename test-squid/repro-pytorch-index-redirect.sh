@@ -139,6 +139,21 @@ else
     fi
 fi
 
+# --- A6 pip 端到端（与 uv 不同的链接解析器）-------------------------------
+# pip 用 requests 跟 302、用 urljoin(response.url, href) 解析；与 uv 是两套实现，
+# 必须各自验证（issue #45 的 workflow 里 pip 与 uv 都在用）。
+if command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1; then
+    rm -rf "$TMP/pipdl"; mkdir -p "$TMP/pipdl"
+    if timeout 180 python3 -m pip download --no-deps --no-cache-dir --disable-pip-version-check \
+        --index-url "$IDX" jinja2 -d "$TMP/pipdl" >"$TMP/pip.log" 2>&1; then
+        pass a6 "pip 经改道索引下载成功（$(ls "$TMP/pipdl" | head -1)）"
+    else
+        fail a6 "pip 下载失败：$(tail -2 "$TMP/pip.log" | tr '\n' ' ')"
+    fi
+else
+    skip a6 "无 python3 + pip"
+fi
+
 # --- A4 负样本：未托管包必须 404 且快 --------------------------------------
 read -r ncode nt < <(fetch "${IDX}anyio/" "$TMP/b4" "$TMP/h4")
 if [ "$ncode" = "404" ]; then
