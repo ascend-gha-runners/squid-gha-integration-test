@@ -1324,8 +1324,10 @@ tool-modelscope() {
 
 # torch 官方索引（download.pytorch.org）——sglang / ROLL / LLaMA-Factory / fla /
 # sgl-kernel-npu 的真实装法：pip/uv --index-url https://download.pytorch.org/whl/{cpu,xpu}。
-# 规则11 明确 pytorch 官方源不重写 → 该流量经 squid 直通（不依赖 helper），
-# 日常只做索引可达 + 版本解析；HEAVY=1 才真下 wheel（~200MB，冷拉可能很慢）。
+# 规则11 默认不重写 pytorch 官方源；开了 squid.urlRewrite.pytorchIndex 的集群
+# （gy-006 试点）会把 /whl/*/ 透明改道到镜像（含镜像页 root-relative 前缀映射，W6 守护）。
+# 所以本用例只断言「索引可达 + 版本解析 + （HEAVY）wheel 完整」，不绑定上游 host——
+# 改道与否都应通过；重写行为本身的契约由 W6 断言。
 tool-torch() {
     ensure_pip || { echo "❌ pip 不可用且 bootstrap 失败"; return 1; }
     local log="$RESULTS_DIR/tool-torch.log"
