@@ -843,6 +843,40 @@ ck_git_rewrite() {
 # 不能改回 rewrite-url：gh-proxy 的 302 Location 是相对路径（/https://github.com/...），
 # 经正向代理的客户端会按原始 host github.com 解析成
 # https://github.com/https://github.com/... → 404（gy-006 实测）。
+# 规则11（可选）pytorchIndex：download.pytorch.org/whl/*/ 透明改道到镜像。
+# 开没开用"索引页是否含 /pytorch-wheels/"判定（与 rewrite 策略探测同思路）；
+# 开启时断言：索引页来自镜像、页内 href 按客户端规则解析出的绝对 URL 仍可取
+# （镜像页 href 是 root-relative 绝对路径 /pytorch-wheels/、/pypi-packages/，
+#  透明 rewrite 下客户端把它们拼回 download.pytorch.org，没映射就会 403）。
+# 未开启的集群（未开开关 / direct 策略）仅提示，不判红。
+ck_pytorch_index() {
+    local url="https://download.pytorch.org/whl/cpu/torch/" body="$RESULTS_DIR/parity-pytorch.html"
+    local code href whl
+    code=$(curl -sS -L --max-time 60 -o "$body" -w '%{http_code}' "$url" 2>>"$RESULTS_DIR/parity.log")
+    if [ "$code" != "200" ]; then
+        echo "✗ pytorch-index GET=$code"; P_FAIL=$((P_FAIL+1)); return 1
+    fi
+    if ! grep -q '/pytorch-wheels/' "$body"; then
+        echo "ℹ️ pytorch-index 未开启（索引页非镜像，policy=$REWRITE_POLICY）——跳过"
+        P_PASS=$((P_PASS+1)); return 0
+    fi
+    href=$(grep -o '<a [^>]*href="[^"]*"[^>]*>' "$body" | grep 'data-dist-info-metadata' | head -1         | sed -n 's/.*href="\([^"]*\)".*/\1/p')
+    href="${href%%#*}"
+    case "$href" in
+        http*) whl="$href" ;;
+        /*)    whl="https://download.pytorch.org$href" ;;
+        *)     whl="" ;;
+    esac
+    if [ -z "$whl" ]; then
+        echo "✗ pytorch-index 镜像页无可解析 href"; P_FAIL=$((P_FAIL+1)); return 1
+    fi
+    code=$(curl -sSL --max-time 60 -r 0-1023 -o /dev/null -w '%{http_code}' "$whl" 2>>"$RESULTS_DIR/parity.log")
+    case "$code" in
+        200|206) echo "✓ pytorch-index 索引来自镜像 + href 解析后 wheel $code（$whl）"; P_PASS=$((P_PASS+1)) ;;
+        *)       echo "✗ pytorch-index href 解析后 wheel 不可取（$whl → $code）"; P_FAIL=$((P_FAIL+1)); return 1 ;;
+    esac
+}
+
 GH_LATEST_URL="${GH_LATEST_URL:-https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64}"
 GH_LATEST_PROXY_HOST="${GH_LATEST_PROXY_HOST:-gh-proxy.test.osinfra.cn}"
 ck_gh_latest() {
@@ -981,6 +1015,9 @@ rewrite-parity() {
     echo "--- 规则10a rustup → huaweicloud（manifest 签名 + bootstrap 固定映射）---"
     ck_get rustup-manifest https://static.rust-lang.org/dist/channel-rust-stable.toml 200 '' 'manifest-version'
     ck_head rustup-init https://sh.rustup.rs 200
+
+    echo "--- 规则11（可选）pytorchIndex：/whl/*/ 改道镜像（索引 + 客户端解析出的 href）---"
+    ck_pytorch_index
 
     echo "--- 负样本对照（R14）：故意去掉 nju 的 /cloud/ 前缀 → 期望 404/403 ---"
     neg_expect_404 conda-nocloud https://mirror.nju.edu.cn/anaconda/conda-forge/linux-64/repodata.json
