@@ -67,9 +67,9 @@ host_of() { printf '%s' "$1" | sed -E 's#^([a-z]+://[^/]+).*#\1#'; }
 if [ "${PT_EXPECT_403:-0}" = "1" ]; then
     read -r code t < <(fetch "${IDX}anyio/" "$TMP/b0" "$TMP/h0")
     if [ "$code" = "403" ]; then
-        pass a6 "基线：未托管包回 403（改道关闭，符合预期）"
+        pass a0 "基线：未托管包回 403（改道关闭，符合预期）"
     else
-        fail a6 "基线：期望 403，实际 $code"
+        fail a0 "基线：期望 403，实际 $code"
     fi
     echo "RESULT: pass=$PASS fail=$FAIL warn=$WARN skip=$SKIP"
     [ "$FAIL" -gt 0 ] && exit 1
