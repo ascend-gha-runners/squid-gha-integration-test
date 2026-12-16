@@ -154,25 +154,27 @@ ensure_py_pip() {
 if ensure_py_pip; then
     rm -rf "$TMP/pipdl"; mkdir -p "$TMP/pipdl"
     if timeout 180 python3 -m pip download --no-deps --no-cache-dir --disable-pip-version-check \
-        --index-url "$IDX" jinja2 -d "$TMP/pipdl" >"$TMP/pip.log" 2>&1; then
+        --index-url "$IDX" jinja2 -d "$TMP/pipdl" >"$RESULT_DIR/w6-pip.log" 2>&1; then
         pass a6 "pip 经改道索引下载成功（$(ls "$TMP/pipdl" | head -1)）"
     else
-        fail a6 "pip 下载失败：$(tail -2 "$TMP/pip.log" | tr '\n' ' ')"
+        fail a6 "pip 下载失败：$(tail -2 "$RESULT_DIR/w6-pip.log" | tr '\n' ' ')"
     fi
-    # uv 可能未装：用刚 bootstrap 的 pip 装一个（与 tool-12 uv 同法）
+    # uv 可能未装：用刚 bootstrap 的 pip 装一个（与 tool-12 uv 同法）。
+    # runner 的 PATH 不一定含 ~/.local/bin → 统一用 `python3 -m uv` 调。
     if ! command -v uv >/dev/null 2>&1; then
-        python3 -m pip install --quiet uv >"$TMP/uv-install.log" 2>&1 || true
+        python3 -m pip install --quiet uv >"$RESULT_DIR/w6-uv-install.log" 2>&1 || true
     fi
-    if command -v uv >/dev/null 2>&1; then
+    if command -v uv >/dev/null 2>&1 || python3 -m uv --version >/dev/null 2>&1; then
+        UVBIN="uv"; python3 -m uv --version >/dev/null 2>&1 && UVBIN="python3 -m uv"
         rm -rf "$TMP/uvv"; python3 -m venv "$TMP/uvv" >/dev/null 2>&1
-        if timeout 180 uv pip install --dry-run --no-cache --python "$TMP/uvv/bin/python" \
-            --index-url "$IDX" jinja2 >"$TMP/uv.log" 2>&1; then
-            pass a7 "uv 经改道索引解析成功（$(grep -E 'Resolved|Would install' "$TMP/uv.log" | head -1 | tr -d '\n')）"
+        if timeout 180 $UVBIN pip install --dry-run --no-cache --python "$TMP/uvv/bin/python" \
+            --index-url "$IDX" jinja2 >"$RESULT_DIR/w6-uv.log" 2>&1; then
+            pass a7 "uv 经改道索引解析成功（$(grep -E 'Resolved|Would install' "$RESULT_DIR/w6-uv.log" | head -1 | tr -d '\n')）"
         else
-            fail a7 "uv 解析失败：$(tail -2 "$TMP/uv.log" | tr '\n' ' ')"
+            fail a7 "uv 解析失败：$(tail -2 "$RESULT_DIR/w6-uv.log" | tr '\n' ' ')"
         fi
     else
-        skip a7 "无 uv（安装失败）"
+        skip a7 "无 uv（安装失败，见 w6-uv-install.log）"
     fi
 else
     skip a6 "无 python3 + pip（bootstrap 失败）"
