@@ -161,8 +161,11 @@ if ensure_py_pip; then
     fi
     # uv 可能未装：用刚 bootstrap 的 pip 装一个（与 tool-12 uv 同法）。
     # runner 的 PATH 不一定含 ~/.local/bin → 统一用 `python3 -m uv` 调。
-    if ! command -v uv >/dev/null 2>&1; then
-        python3 -m pip install --quiet uv >"$RESULT_DIR/w6-uv-install.log" 2>&1 || true
+    if ! command -v uv >/dev/null 2>&1 && ! python3 -m uv --version >/dev/null 2>&1; then
+        # 与 run-suite.sh 的 pip_install 同法：PEP 668 externally-managed 环境要 --break-system-packages
+        python3 -m pip install --quiet uv >"$RESULT_DIR/w6-uv-install.log" 2>&1 \
+            || python3 -m pip install --quiet --break-system-packages uv >>"$RESULT_DIR/w6-uv-install.log" 2>&1 \
+            || true
     fi
     if command -v uv >/dev/null 2>&1 || python3 -m uv --version >/dev/null 2>&1; then
         UVBIN="uv"; python3 -m uv --version >/dev/null 2>&1 && UVBIN="python3 -m uv"
