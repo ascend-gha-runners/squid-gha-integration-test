@@ -98,7 +98,6 @@ def fetch(url, proxy=True, timeout=None, extra_headers=None, read_bytes=None):
 
 
 HREF_RE = re.compile(r'href="([^"]*)"')
-FILE_EXTS = (".whl", ".tar.gz", ".zip", ".tar.bz2", ".tgz")
 
 
 def hrefs(html):
@@ -106,8 +105,11 @@ def hrefs(html):
 
 
 def is_file_href(h):
+    """镜像页里除目录（以 / 结尾）外的 href 都是文件对象：
+    .whl / .tar.gz / .zip / .exe / .egg ... 全部计入（2026-12-16 实测 numpy/pillow 有
+    .exe/.egg，若只认 .whl/.tar.gz/.zip 会漏掉约 980 个唯一文件）。"""
     path = h.split("#", 1)[0]
-    return any(path.lower().endswith(e) for e in FILE_EXTS)
+    return bool(path) and not path.endswith("/")
 
 
 def file_entries(html):
@@ -158,7 +160,7 @@ def range_check(url, proxy=True):
 
 def check_package(pkg):
     url = INDEX + pkg + "/"
-    result = {"pkg": pkg, "bad": [], "warn": [], "classes": [], "files": 0}
+    result = {"pkg": pkg, "bad": [], "warn": [], "classes": [], "files": 0, "links": 0}
     try:
         st, body = fetch(url, proxy=True)
     except Exception as e:  # noqa: BLE001
@@ -178,6 +180,7 @@ def check_package(pkg):
         return result
     f_p = file_entries(html_p)
     result["files"] = len(f_p)
+    result["links"] = sum(1 for h in hrefs(html_p) if is_file_href(h))
     # 与官方直连页逐条比对
     try:
         st_o, body_o = fetch(url, proxy=False)
@@ -289,16 +292,18 @@ def main():
         for r in ex.map(check_package, pkgs):
             results.append(r)
     total_files = 0
+    total_links = 0
     bad_pkgs = []
     warn_pkgs = []
     route_counts = {"sjtu_pytorch": 0, "sjtu_pypi": 0, "nvidia_cn": 0}
     for r in results:
         total_files += r["files"]
+        total_links += r["links"]
         for c in r["classes"]:
             route_counts[c] = route_counts.get(c, 0) + 1
         tsv_lines.append(
             f"pkg:{r['pkg']}\t{'FAIL' if r['bad'] else 'PASS'}\t"
-            f"files={r['files']} routes={','.join(r['classes'])} "
+            f"files={r['files']} links={r['links']} routes={','.join(r['classes'])} "
             f"{'| '.join(r['bad'])} {'| '.join(r['warn'])}".strip()
         )
         if r["bad"]:
@@ -313,7 +318,7 @@ def main():
         mark(
             "w7-all",
             "PASS",
-            f"{len(pkgs)} 个包全部通过（{total_files} 条文件条目；路由包数 {route_counts}）",
+            f"{len(pkgs)} 个包全部通过（{total_links} 条文件链接 / {total_files} 个唯一文件；路由包数 {route_counts}）",
         )
     if warn_pkgs:
         mark("w7-warn", "WARN", f"{len(warn_pkgs)} 个包有警告（例：{warn_pkgs[0]['pkg']}: {warn_pkgs[0]['warn'][0][:120]}）")
