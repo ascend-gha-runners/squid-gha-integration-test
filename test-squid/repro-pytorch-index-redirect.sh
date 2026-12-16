@@ -139,10 +139,19 @@ else
     fi
 fi
 
-# --- A6 pip 端到端（与 uv 不同的链接解析器）-------------------------------
-# pip 用 requests 跟 302、用 urljoin(response.url, href) 解析；与 uv 是两套实现，
+# --- A6/A7 真实客户端端到端（pip 与 uv 是两套链接解析实现）------------------
+# pip 用 requests 跟 302、用 urljoin(response.url, href) 解析；uv 自己实现。
 # 必须各自验证（issue #45 的 workflow 里 pip 与 uv 都在用）。
-if command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1; then
+ensure_py_pip() {
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 -m pip --version >/dev/null 2>&1 && return 0
+    python3 -m ensurepip --default-pip >/dev/null 2>&1 && return 0
+    local SUDO=""; command -v sudo >/dev/null 2>&1 && SUDO=sudo
+    $SUDO apt-get update -qq >/dev/null 2>&1
+    $SUDO apt-get install -y -qq python3-pip >/dev/null 2>&1
+    python3 -m pip --version >/dev/null 2>&1
+}
+if ensure_py_pip; then
     rm -rf "$TMP/pipdl"; mkdir -p "$TMP/pipdl"
     if timeout 180 python3 -m pip download --no-deps --no-cache-dir --disable-pip-version-check \
         --index-url "$IDX" jinja2 -d "$TMP/pipdl" >"$TMP/pip.log" 2>&1; then
@@ -150,8 +159,24 @@ if command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&
     else
         fail a6 "pip 下载失败：$(tail -2 "$TMP/pip.log" | tr '\n' ' ')"
     fi
+    # uv 可能未装：用刚 bootstrap 的 pip 装一个（与 tool-12 uv 同法）
+    if ! command -v uv >/dev/null 2>&1; then
+        python3 -m pip install --quiet uv >"$TMP/uv-install.log" 2>&1 || true
+    fi
+    if command -v uv >/dev/null 2>&1; then
+        rm -rf "$TMP/uvv"; python3 -m venv "$TMP/uvv" >/dev/null 2>&1
+        if timeout 180 uv pip install --dry-run --no-cache --python "$TMP/uvv/bin/python" \
+            --index-url "$IDX" jinja2 >"$TMP/uv.log" 2>&1; then
+            pass a7 "uv 经改道索引解析成功（$(grep -E 'Resolved|Would install' "$TMP/uv.log" | head -1 | tr -d '\n')）"
+        else
+            fail a7 "uv 解析失败：$(tail -2 "$TMP/uv.log" | tr '\n' ' ')"
+        fi
+    else
+        skip a7 "无 uv（安装失败）"
+    fi
 else
-    skip a6 "无 python3 + pip"
+    skip a6 "无 python3 + pip（bootstrap 失败）"
+    skip a7 "无 python3 + pip/uv"
 fi
 
 # --- A4 负样本：未托管包必须 404 且快 --------------------------------------
