@@ -574,6 +574,30 @@ jobs:
           path: /tmp/test-squid-results/
           if-no-files-found: warn
 
+  pytorch-index-all:
+    name: PyTorch /whl/cpu 全量 113 包索引改写一致性（W7，opt-in）
+    # issue #45：pytorchIndex 把 download.pytorch.org/whl/*/ 改写到 SJTU 镜像。
+    # 2026-12-16 mirror monitor：/whl/cpu/ 根索引 113 个包在 SJTU 侧索引内容一一对应
+    # （文件名+sha256 0 差异），但链接路由分三类（sjtu_pytorch/sjtu_pypi/nvidia_cn）。
+    # 本用例逐包验证改写对每个包都成立，而不是只抽 torch/anyio 几个样本。
+    # opt-in：only 含 w7 / pytorch-index-all 才跑。
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',w7,') || contains(format(',{0},', inputs.only), ',pytorch-index-all,')) }}
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 W7
+        run: bash test-squid/run-suite.sh --mode pytorch-index-all
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-pytorch-index-all
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
+
   pytorch-index:
     name: PyTorch 索引改道契约（W6，opt-in）
     # issue #45：gy-003 的 vllm-ascend 日测被 download.pytorch.org 的 403 探测长尾打挂。

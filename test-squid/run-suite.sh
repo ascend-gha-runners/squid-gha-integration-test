@@ -2234,6 +2234,14 @@ elif [ "$MODE" = "apt-byhash" ]; then
     run_timed apt-byhash-immut    "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" immutable
     run_timed apt-byhash-hit      "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" byhash
     run_timed apt-byhash-mutable  "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" mutable
+elif [ "$MODE" = "pytorch-index-all" ]; then
+    # W7（issue #45）：PyTorch /whl/cpu 全量 113 包索引改写一致性。
+    # 逐包比对「经代理（改写后 SJTU 镜像页）与官方直连页」的文件条目（名字+sha256）、
+    # 链接分类（/pytorch-wheels、/pypi-packages、pypi.nvidia.cn 三类）、
+    # 并对每类路由各抽 1 个文件经代理请求确认可取。
+    run_timed env-snapshot        "$LAYER" env-snapshot
+    run_timed meta-trace          "$LAYER" meta-trace
+    run_timed pytorch-index-all   "$LAYER" env RESULT_DIR="$RESULTS_DIR" python3 "$SCRIPT_DIR/repro-pytorch-index-all.py"
 elif [ "$MODE" = "pytorch-index" ]; then
     # W6（issue #45）：PyTorch 索引改道对客户端是否成立。判据与实现无关——索引页
     # 最终来自镜像、页内 href 按客户端规则解析出的 wheel/metadata 可取、未托管包 404。
@@ -2253,7 +2261,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | pytorch-index）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | pytorch-index | pytorch-index-all）" >&2
     exit 2
 fi
 
