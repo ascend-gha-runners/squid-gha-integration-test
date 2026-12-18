@@ -1356,6 +1356,45 @@ tool-torch() {
     echo "✅ torch 官方索引经 squid 通过"
 }
 
+# torch-npu 真实安装链——vllm-omni / verl-omni / LLaMA-Factory 的 NPU CI 标准装法：
+#   torch CPU 版走 download.pytorch.org 官方索引（规则11：pytorch 官方源不重写，经 squid 直通），
+#   torch-npu 走 PyPI（squid 回源 files.pythonhosted.org）。完整执行
+#   「装→import→版本」闭环；torch wheel ~180MB，冷拉较慢，单连接超时放宽。
+# 版本取上游 requirements 实际 pin：torch==2.10.0+cpu + torch-npu==2.10.0.post7
+# （verl-omni/docs/start/install_npu.md、LlamaFactory/requirements/npu.txt）。
+tool-torch-npu() {
+    ensure_pip || { echo "❌ pip 不可用且 bootstrap 失败"; return 1; }
+    local log="$RESULTS_DIR/tool-torch-npu.log"
+    : > "$log"
+    # 本用例专用安装封装：pip 输出留日志（失败可 tail 归因）+ PEP 668 回退
+    _torch_npu_pip() {
+        python3 -m pip install --timeout 300 --no-cache-dir "$@" >> "$log" 2>&1 \
+            || python3 -m pip install --timeout 300 --no-cache-dir --break-system-packages "$@" >> "$log" 2>&1
+    }
+    python3 -V >> "$log" 2>&1
+    echo "ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-<unset>}" | tee -a "$log"
+    # setuptools/wheel/packaging 兜底（极简镜像缺 wheel）
+    python3 -c "import setuptools, wheel, packaging" 2>/dev/null \
+        || _torch_npu_pip setuptools wheel packaging \
+        || { echo "❌ setuptools/wheel/packaging 安装失败（tail: $(tail -2 "$log" | tr '\n' ' ')）"; return 1; }
+    # torch CPU 版：官方索引（幂等：已装则跳过）
+    python3 -c "import torch" 2>/dev/null \
+        || _torch_npu_pip --extra-index-url "$TORCH_INDEX_URL" "torch==2.10.0+cpu" \
+        || { echo "❌ torch==2.10.0+cpu 安装失败（tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 1; }
+    # torch-npu：PyPI（幂等：已装则跳过）
+    python3 -m pip show torch-npu >/dev/null 2>&1 \
+        || _torch_npu_pip "torch-npu==2.10.0.post7" \
+        || { echo "❌ torch-npu==2.10.0.post7 安装失败（tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 1; }
+    local tv nv
+    tv=$(python3 -c "import torch; print(torch.__version__)" 2>>"$log") \
+        || { echo "❌ torch import 失败（tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 1; }
+    nv=$(python3 -c "from importlib.metadata import version; print(version('torch-npu'))" 2>>"$log") \
+        || { echo "❌ torch-npu 版本查询失败"; return 1; }
+    [ "$tv" = "2.10.0+cpu" ] || { echo "❌ torch 版本不符（$tv，期望 2.10.0+cpu）"; return 1; }
+    [ "$nv" = "2.10.0.post7" ] || { echo "❌ torch-npu 版本不符（$nv，期望 2.10.0.post7）"; return 1; }
+    echo "✅ torch=$tv torch-npu=$nv 安装→import→版本全链路经 squid 通过"
+}
+
 # hf CLI（huggingface_hub）——sglang / Ascend-sglang / sglang-omni 的 NPU CI 显式
 # 设置 HF_ENDPOINT=https://hf-mirror.com 后 `hf download` / snapshot_download。
 # 该维度是「真实 CI 现状复刻」，不参与 no-mirror（R12）判定；镜像 URL 原样保留。
@@ -2130,6 +2169,7 @@ elif [ "$MODE" = "tools" ]; then
     run_timed tool-pnpm         "$LAYER" tool-pnpm
     run_timed tool-uv           "$LAYER" tool-uv
     run_timed tool-torch        "$LAYER" tool-torch
+    run_timed tool-torch-npu    "$LAYER" tool-torch-npu
     run_timed tool-goproxy      "$LAYER" tool-goproxy
     run_timed tool-wget         "$LAYER" tool-wget
     run_timed tool-gitlfs       "$LAYER" tool-gitlfs
