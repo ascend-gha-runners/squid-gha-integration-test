@@ -1362,9 +1362,14 @@ tool-torch() {
 #   「装→import→版本」闭环；torch wheel ~180MB，冷拉较慢，单连接超时放宽。
 # 版本取上游 requirements 实际 pin：torch==2.10.0+cpu + torch-npu==2.10.0.post7
 # （verl-omni/docs/start/install_npu.md、LlamaFactory/requirements/npu.txt）。
+# 隔离：装进独立 --target 目录（PYTHONPATH 隔离），避免 torch-npu 经 torch device
+# backend autoload 注册后污染同环境后续 import torch 的用例（run 50241548457 实测
+# 连坐 tool-modelscope）。runner 层无 CANN，import torch 会被 torch_npu 扩展拖挂 →
+# 用 torch 官方开关 TORCH_DEVICE_BACKEND_AUTOLOAD=0（仅本用例子进程）；CANN 容器层
+# 不设，走真实完整加载。
 tool-torch-npu() {
     ensure_pip || { echo "❌ pip 不可用且 bootstrap 失败"; return 1; }
-    local log="$RESULTS_DIR/tool-torch-npu.log"
+    local log="$RESULTS_DIR/tool-torch-npu.log" d="$RESULTS_DIR/torch-npu-target"
     : > "$log"
     # 本用例专用安装封装：pip 输出留日志（失败可 tail 归因）+ PEP 668 回退
     _torch_npu_pip() {
@@ -1373,26 +1378,31 @@ tool-torch-npu() {
     }
     python3 -V >> "$log" 2>&1
     echo "ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-<unset>}" | tee -a "$log"
-    # setuptools/wheel/packaging 兜底（极简镜像缺 wheel）
+    rm -rf "$d"; mkdir -p "$d"
+    # setuptools/wheel/packaging 兜底（极简镜像缺 wheel；装原环境，不影响隔离验证）
     python3 -c "import setuptools, wheel, packaging" 2>/dev/null \
         || _torch_npu_pip setuptools wheel packaging \
         || { echo "❌ setuptools/wheel/packaging 安装失败（tail: $(tail -2 "$log" | tr '\n' ' ')）"; return 1; }
-    # torch CPU 版：官方索引（幂等：已装则跳过）
-    python3 -c "import torch" 2>/dev/null \
-        || _torch_npu_pip --extra-index-url "$TORCH_INDEX_URL" "torch==2.10.0+cpu" \
+    # torch CPU 版：官方索引 → 隔离目录
+    _torch_npu_pip --target "$d" --extra-index-url "$TORCH_INDEX_URL" "torch==2.10.0+cpu" \
         || { echo "❌ torch==2.10.0+cpu 安装失败（tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 1; }
-    # torch-npu：PyPI（幂等：已装则跳过）
-    python3 -m pip show torch-npu >/dev/null 2>&1 \
-        || _torch_npu_pip "torch-npu==2.10.0.post7" \
+    # torch-npu：PyPI → 隔离目录
+    _torch_npu_pip --target "$d" "torch-npu==2.10.0.post7" \
         || { echo "❌ torch-npu==2.10.0.post7 安装失败（tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 1; }
     local tv nv
-    tv=$(python3 -c "import torch; print(torch.__version__)" 2>>"$log") \
-        || { echo "❌ torch import 失败（tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 1; }
-    nv=$(python3 -c "from importlib.metadata import version; print(version('torch-npu'))" 2>>"$log") \
+    if [ "$LAYER" = "runner" ]; then
+        echo "runner 层无 CANN → TORCH_DEVICE_BACKEND_AUTOLOAD=0（跳过 torch_npu 后端自动加载）" | tee -a "$log"
+        tv=$(env TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH="$d" python3 -c "import torch; print(torch.__version__)" 2>>"$log") \
+            || { echo "❌ torch import 失败（tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 1; }
+    else
+        tv=$(PYTHONPATH="$d" python3 -c "import torch; print(torch.__version__)" 2>>"$log") \
+            || { echo "❌ torch import 失败（tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 1; }
+    fi
+    nv=$(PYTHONPATH="$d" python3 -c "from importlib.metadata import version; print(version('torch-npu'))" 2>>"$log") \
         || { echo "❌ torch-npu 版本查询失败"; return 1; }
     [ "$tv" = "2.10.0+cpu" ] || { echo "❌ torch 版本不符（$tv，期望 2.10.0+cpu）"; return 1; }
     [ "$nv" = "2.10.0.post7" ] || { echo "❌ torch-npu 版本不符（$nv，期望 2.10.0.post7）"; return 1; }
-    echo "✅ torch=$tv torch-npu=$nv 安装→import→版本全链路经 squid 通过"
+    echo "✅ torch=$tv torch-npu=$nv 安装→import→版本全链路经 squid 通过（隔离目录 $(du -sh "$d" 2>/dev/null | cut -f1)）"
 }
 
 # hf CLI（huggingface_hub）——sglang / Ascend-sglang / sglang-omni 的 NPU CI 显式

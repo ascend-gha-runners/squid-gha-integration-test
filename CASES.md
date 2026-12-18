@@ -241,7 +241,7 @@ torch wheel 全量下载。runner 与 CANN 容器层各跑一遍。
 | `tool-npm` / `tool-pnpm` | tool-09/15 | 默认 registry 安装 express / bootstrap pnpm 后安装 | 规则7 |
 | `tool-uv` | tool-12 | pip bootstrap uv + uv pip install | 规则1 |
 | `tool-torch` | —（上游仓库增补） | `download.pytorch.org/whl/cpu` 索引可达 + 版本解析；`HEAVY=1` 全量下载 torch wheel 并校验 ZIP 魔数（规则11：pytorch 官方源不重写，经 squid 直通） | 规则11、R13 |
-| `tool-torch-npu` | —（上游仓库增补） | 真实安装链 e2e：`torch==2.10.0+cpu`（官方索引）+ `torch-npu==2.10.0.post7`（PyPI）pip 安装→import→版本校验（verl-omni / LlamaFactory npu.txt 实际 pin） | 规则11、R13 |
+| `tool-torch-npu` | —（上游仓库增补） | 真实安装链 e2e（隔离 `--target` 目录，防 torch-npu 经 device backend autoload 污染共享环境）：`torch==2.10.0+cpu`（官方索引）+ `torch-npu==2.10.0.post7`（PyPI）pip 安装→import→版本校验；runner 层无 CANN 用 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`，CANN 容器层完整加载（verl-omni / LlamaFactory npu.txt 实际 pin） | 规则11、R13 |
 | `tool-goproxy` | tool-04 | go 缺失时官方 tarball bootstrap（squid 大文件下载）+ `go mod download` | 规则5 |
 | `tool-wget` | tool-06 | 官方 github release wget + ELF 魔数 | 规则3 |
 | `tool-gitlfs` | tool-14 | git-lfs 官方 release bootstrap（curl，极简镜像无 wget） | 规则3 |
