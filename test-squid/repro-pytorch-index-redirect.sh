@@ -61,6 +61,13 @@ fi
 fetch() {
     curl -sS --max-time "$TIMEOUT" -o "$2" -D "$3" -w '%{http_code} %{time_total}' "$1" 2>>"$PHASE" || echo "000 0"
 }
+# fetch_eff <url> <outbody> <outheaders> -> "code time_total url_effective"
+# 跟随重定向并给出最终 URL：SJTU 镜像 2026-12-21 起对 /pytorch-wheels、/pypi-packages
+# 返回 302 → ftp.sjtu.edu.cn（新后端），客户端必须跟随（PEP 503 索引/对象都跟）。
+fetch_eff() {
+    curl -sSL --max-time "$TIMEOUT" -o "$2" -D "$3" \
+        -w '%{http_code} %{time_total} %{url_effective}' "$1" 2>>"$PHASE" || echo "000 0 $1"
+}
 host_of() { printf '%s' "$1" | sed -E 's#^([a-z]+://[^/]+).*#\1#'; }
 
 # --- 基线对照（改道关闭时）--------------------------------------------------
@@ -77,17 +84,8 @@ if [ "${PT_EXPECT_403:-0}" = "1" ]; then
 fi
 
 # --- A1 托管包索引 ----------------------------------------------------------
-read -r code t < <(fetch "${IDX}torch/" "$TMP/b1" "$TMP/h1")
-eff="${IDX}torch/"
-if [ "$code" = "301" ] || [ "$code" = "302" ]; then
-    loc="$(awk 'BEGIN{IGNORECASE=1} /^location:/{sub(/\r$/,"",$2); print $2}' "$TMP/h1" | head -1)"
-    if [ -z "$loc" ]; then
-        fail a1 "索引回 $code 但没有 Location"
-    else
-        eff="$loc"
-        read -r code t < <(fetch "$eff" "$TMP/b1" "$TMP/h1")
-    fi
-fi
+# 跟随重定向链（mirror.sjtu.edu.cn 2026-12-21 起 302 → ftp.sjtu.edu.cn）
+read -r code t eff < <(fetch_eff "${IDX}torch/" "$TMP/b1" "$TMP/h1")
 if [ "$code" != "200" ]; then
     fail a1 "索引页最终状态 $code（期望 200），eff=$eff"
 elif grep -q '/pytorch-wheels/' "$TMP/b1"; then
@@ -185,7 +183,8 @@ else
 fi
 
 # --- A4 负样本：未托管包必须 404 且快 --------------------------------------
-read -r ncode nt < <(fetch "${IDX}anyio/" "$TMP/b4" "$TMP/h4")
+# 跟随重定向链后看最终状态（302 本身不是 404，需要跟到 ftp 的 404）
+read -r ncode nt _ < <(fetch_eff "${IDX}anyio/" "$TMP/b4" "$TMP/h4")
 if [ "$ncode" = "404" ]; then
     if awk -v t="$nt" 'BEGIN{exit !(t < 2)}'; then
         pass a4 "未托管包 404 且 ${nt}s（不跨境回源）"
@@ -197,7 +196,7 @@ else
 fi
 
 # --- A5 缓存（软判据）-------------------------------------------------------
-read -r c2code c2t < <(fetch "${IDX}torch/" "$TMP/b5" "$TMP/h5")
+read -r c2code c2t _ < <(fetch_eff "${IDX}torch/" "$TMP/b5" "$TMP/h5")
 if grep -qiE '^(cache-status|x-cache|age):.*(hit|[0-9])' "$TMP/h5"; then
     pass a5 "第二发索引出现缓存迹象（$(grep -iE '^(cache-status|x-cache|age):' "$TMP/h5" | head -1 | tr -d '\r')）"
 else

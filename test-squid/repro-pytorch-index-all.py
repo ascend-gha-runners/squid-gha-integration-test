@@ -107,9 +107,15 @@ def hrefs(html):
 def is_file_href(h):
     """镜像页里除目录（以 / 结尾）外的 href 都是文件对象：
     .whl / .tar.gz / .zip / .exe / .egg ... 全部计入（2026-12-16 实测 numpy/pillow 有
-    .exe/.egg，若只认 .whl/.tar.gz/.zip 会漏掉约 980 个唯一文件）。"""
+    .exe/.egg，若只认 .whl/.tar.gz/.zip 会漏掉约 980 个唯一文件）。
+    但官方 nvidia-* 页面底部带 NVIDIA 页脚（developer.nvidia.com 的 contact/terms
+    两个无扩展名外链），不能当文件条目——按 basename 有扩展名过滤（2026-12-21
+    wlcb-001 实测 29 个 nvidia 包因此误报）。"""
     path = h.split("#", 1)[0]
-    return bool(path) and not path.endswith("/")
+    if not path or path.endswith("/"):
+        return False
+    base = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+    return bool(re.search(r"\.[A-Za-z0-9]{1,5}$", base))
 
 
 def file_entries(html):
