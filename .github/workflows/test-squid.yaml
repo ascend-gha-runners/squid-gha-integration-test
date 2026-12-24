@@ -30,6 +30,7 @@
 #                  毒化，2026-10-31 pip hash 校验事故回归守卫）
 #   apt-byhash  —— apt by-hash 长缓存（内容寻址不可变索引被 deny 误伤 → 每次
 #                  apt-get update 全量回源；chart 0.1.31 / PR #2746 回归守卫）
+#   reply-size  —— 响应体大小限制（>400MB 返回 403 + 源站停止；chart 0.1.44）
 #   lfs-storeid —— GitCode LFS/Release CDN 的 store_id 去 query 缓存键
 #                  （lfs-cdn × file-cdn 两域跨签名复用 + 同名替换一致性，
 #                  PR #2272 / issue #2260 回归守卫）
@@ -547,6 +548,28 @@ jobs:
           path: /tmp/repro-miss-p95/
           if-no-files-found: warn
 
+  reply-size:
+    name: 响应体大小限制（reply_body_max_size）
+    # P9：chart 0.1.44 的 squid.replyBodyMaxSize（默认 400MB）验证。
+    # 在 runner pod 上起 mock origin，经 pod IP 回源，避免白名单/外部域干扰；
+    # 判定 403 ERR_TOO_BIG 且源站在 1MiB 内断开（quick_abort_min/max=0）。
+    # opt-in：only=p9 或 only=reply-size 才跑（默认关闭的集群不会误报）。
+    if: ${{ github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',p9,') || contains(format(',{0},', inputs.only), ',reply-size,')) }}
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行响应体大小限制验证
+        run: bash test-squid/run-suite.sh --mode reply-size
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-reply-size
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
+
   stale-index:
     name: 索引页陈旧复现（max-age 陷阱）
     # 2026-10-29 triton-ascend 3.6.0.post2 构建失败取证：镜像源 10-28 21:50 已
@@ -790,7 +813,7 @@ jobs:
   summary:
     name: 汇总
     timeout-minutes: 10
-    needs: [function, concurrency, vllm, parity, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
+    needs: [function, concurrency, vllm, parity, tools, upstream, imagebuild, cabundle, miss-p95, reply-size, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -828,6 +851,7 @@ jobs:
             'test-squid-function:P1-P5' 'test-squid-concurrency:P6' 'test-squid-vllm:P7' \
             'test-squid-parity:W1' 'test-squid-upstream:P8' 'test-squid-imagebuild:B1' \
             'test-squid-cabundle:W3' 'test-squid-tools:T1-T2' 'test-squid-miss-p95:K6' \
+            'test-squid-reply-size:P9' \
             'test-squid-gitcode:W2' 'test-squid-stale-index:K2' 'test-squid-pip-metadata:K3' \
             'test-squid-apt-byhash:K4' 'test-squid-K5:K5' \
             'test-squid-container-function:P1-P5-c' 'test-squid-container-concurrency:P6-c' \
