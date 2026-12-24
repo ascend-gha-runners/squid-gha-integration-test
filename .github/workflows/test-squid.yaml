@@ -33,6 +33,9 @@
 #   lfs-storeid —— GitCode LFS/Release CDN 的 store_id 去 query 缓存键
 #                  （lfs-cdn × file-cdn 两域跨签名复用 + 同名替换一致性，
 #                  PR #2272 / issue #2260 回归守卫）
+#   uv-torch-index —— vllm-ascend CI 的 uv 索引配置 A/B（T4，容器层 opt-in）：
+#                  PyTorch 索引移出 UV_EXTRA_INDEX_URL、改用 UV_TORCH_BACKEND=cpu
+#                  后，真实安装结果是否一致且少查 PyTorch 索引
 #   summary     —— 拉回各 job 的 timings/probes，输出汇总表
 #
 # 用例编号（台账见 CASES.md「用例台账」）：每个 job 对应一个或多个编号，
@@ -786,11 +789,73 @@ jobs:
           name: test-squid-container-pkg
           path: /tmp/test-squid-results/
           if-no-files-found: warn
+  uv-torch-index:
+    name: uv 安装 PyTorch 索引 A/B（vllm-ascend 索引配置，T4）
+    # vllm-ascend CI 的 uv 安装把 download.pytorch.org/whl/cpu/ 放进
+    # UV_EXTRA_INDEX_URL，uv 对每个依赖都到该索引查一次（索引没有的包回 403），
+    # 一次安装 150～225 次查询，而该索引只承载 torch 系列。新配置把索引移出
+    # UV_EXTRA_INDEX_URL，改用 UV_TORCH_BACKEND=cpu（uv pip 接口的开关，只对
+    # PyTorch 生态包使用 PyTorch 索引）。本作业在 CANN 容器里用现行、新两套配置
+    # 各做一次真实安装（torch 系列取 vllm-ascend 的固定版本，另加一批普通依赖），
+    # 断言两次安装结果一致、torch 系列为 +cpu、新配置对该索引的查询只剩
+    # PyTorch 生态包（test-squid/repro-uv-torch-index.sh）。
+    # opt-in：only 含 t4 或 uv-torch-index 才跑（要装两遍 torch，不进默认全量）。
+    # 容器层作业必须串行（issue #2 挂死竞态），挂在容器链末尾；always() 保证
+    # 只选本用例、上游 needs 被 skip 时也照常执行。
+    needs: [container-pkg]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',t4,') || contains(format(',{0},', inputs.only), ',uv-torch-index,')) }}
+    timeout-minutes: 45
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    container:
+      image: ${{ inputs.container_image || 'swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 uv 安装 PyTorch 索引 A/B（容器层）
+        run: bash test-squid/run-suite.sh --mode uv-torch-index --container
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-uv-torch-index
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
+  uv-torch-index-full:
+    name: uv 安装序列重放 A/B（vllm-ascend 310P 安装步骤，T5）
+    # 重放 vllm-ascend 310P 作业的安装序列（_selected_tests.yaml，npu_type=310p）：
+    # vllm 源码安装 → pip uninstall triton → uc-manager → requirements-dev.txt →
+    # mooncake → triton-ascend → vllm-ascend 构建（不编译内核）→ 卸载 triton。
+    # 现行配置（PyTorch 索引在 UV_EXTRA_INDEX_URL 里）与新配置（UV_TORCH_BACKEND=cpu，
+    # vllm-project/vllm-ascend#25415）各跑一遍，断言每一步退出码一致、装到的包逐行
+    # 一致、torch 系列为 +cpu、新配置对 PyTorch 索引的查询只剩 PyTorch 生态包。
+    # opt-in：only 含 t5 或 uv-torch-index-full 才跑（两遍完整安装，40 分钟级）。
+    # 容器层作业必须串行（issue #2 挂死竞态），挂在容器链末尾；always() 保证
+    # 只选本用例、上游 needs 被 skip 时也照常执行。
+    needs: [container-pkg]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',t5,') || contains(format(',{0},', inputs.only), ',uv-torch-index-full,')) }}
+    timeout-minutes: 150
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    container:
+      image: ${{ inputs.container_image || 'swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 uv 安装序列重放（容器层）
+        run: bash test-squid/run-suite.sh --mode uv-torch-index-full --container
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-uv-torch-index-full
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
 
   summary:
     name: 汇总
     timeout-minutes: 10
-    needs: [function, concurrency, vllm, parity, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
+    needs: [function, concurrency, vllm, parity, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg, uv-torch-index, uv-torch-index-full]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -833,7 +898,9 @@ jobs:
             'test-squid-container-function:P1-P5-c' 'test-squid-container-concurrency:P6-c' \
             'test-squid-container-vllm:P7-c' 'test-squid-container-tools:T1-T2-c' \
             'test-squid-container-miss-p95:K6-c' 'test-squid-container-imagebuild:B1-c' \
-            'test-squid-container-cabundle:W3-c' 'test-squid-container-pkg:T3-e'; do
+            'test-squid-container-cabundle:W3-c' 'test-squid-container-pkg:T3-e' \
+            'test-squid-uv-torch-index:T4' \
+            'test-squid-uv-torch-index-full:T5'; do
             name="${pair%%:*}"; ids="${pair#*:}"; d="artifacts/$name"
             # artifact 解包后可能多一层同名目录（path 是目录时），统一用 find 兜住
             tf=$(find "$d" -maxdepth 3 -name timings.tsv -print -quit 2>/dev/null || true)

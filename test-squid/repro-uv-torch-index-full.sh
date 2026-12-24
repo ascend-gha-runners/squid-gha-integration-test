@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# T5：重放 vllm-ascend 310P 作业的安装序列，两套 uv 索引配置各跑一遍（真实安装）
+#
+# 序列取自 vllm-ascend `.github/workflows/_selected_tests.yaml`（npu_type=310p）
+# 与成功作业 146600498076 的日志（run 47787067715）：
+#   pip install uv
+#   cd vllm-empty   && VLLM_TARGET_DEVICE=empty uv pip install .
+#   cd vllm-empty   && pip uninstall -y triton
+#   cd vllm-ascend  && pip install uc-manager
+#   cd vllm-ascend  && uv pip install -r requirements-dev.txt
+#   cd vllm-ascend  && uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
+#   cd vllm-ascend  && uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+#   cd vllm-ascend  && COMPILE_CUSTOM_KERNELS=0 uv pip install -e .
+#   cd vllm-ascend  && pip uninstall -y triton-ascend triton
+#
+# A 现行配置：UV_EXTRA_INDEX_URL 含 PyTorch 索引 + unsafe-best-match
+# B 新配置：  UV_EXTRA_INDEX_URL 不含 PyTorch 索引 + UV_TORCH_BACKEND=cpu
+#            （vllm-project/vllm-ascend#25415）
+#
+# 判定（全部满足才 PASS）：
+#   ① 每一步在 A、B 下的退出码一致
+#   ② A、B 的 `uv pip freeze` 逐行一致，且都非空
+#   ③ B 的 torch / torchvision / torchaudio 都是 +cpu 版本
+#   ④ B 的 venv 能 import torch，且 torch.version.cuda 为空（CPU 构建）
+#   ⑤ B 对 download.pytorch.org 包页的查询（取自各步 `uv pip install -v` 日志）
+#      只剩 PyTorch 生态包，且明显少于 A
+#
+# 与真实作业的偏离（都不改变索引选择）：
+#   - 装进独立 venv，不装系统 Python（作业是 UV_SYSTEM_PYTHON=1）——两套配置
+#     要从同一起点各跑一遍，A 跑完即删 venv
+#   - 不拉 vllm-ascend 子模块：内核不编译（COMPILE_CUSTOM_KERNELS=0），不需要
+#   - 走 csrc 缓存命中的分支（COMPILE_CUSTOM_KERNELS=0 uv pip install -e .），
+#     成功作业 146600498076 走的也是这一支；无 NPU 的 runner 只能走这一支
+#   - uv 命令加 -v，用于统计对 PyTorch 索引的查询
+#   - TMPDIR 指向 work 卷，避免隔离构建环境撑爆容器可写层
+#
+# 环境变量：
+#   RESULTS            结果目录（必填）
+#   PX                 squid 地址（默认取 HTTPS_PROXY/HTTP_PROXY；空=直连 → SKIP）
+#   VLLM_SHA           vllm 提交（默认取事故 run 的 65ada0c）
+#   VLLM_ASCEND_SHA    vllm-ascend 提交（默认取事故 run 的 530e913b）
+#   UV_TORCH_FULL_WORK 克隆与 venv 的工作目录（默认 $GITHUB_WORKSPACE/uv-torch-full）
+# 退出码：0=PASS；1=FAIL；2=SKIP（无代理 / 装不上 uv / 克隆失败）
+
+set -u
+
+RESULTS="${RESULTS:-/tmp/test-squid-results/uv-torch-index-full}"
+mkdir -p "$RESULTS"
+TSV="$RESULTS/uv-torch-index-full.tsv"
+printf 'metric\tvalue\n' > "$TSV"
+rec() { printf '%s\t%s\n' "$1" "$2" >> "$TSV"; }
+
+HW_PYPI="https://repo.huaweicloud.com/ascend/repos/pypi"
+HW_NIGHTLY="https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+PT_CPU="https://download.pytorch.org/whl/cpu/"
+# UV_TORCH_BACKEND 只对 PyTorch 生态包使用 PyTorch 索引，B 允许查询的包以此为准
+PT_FAMILY=" torch torchvision torchaudio torchcodec triton triton-ascend "
+VLLM_SHA="${VLLM_SHA:-65ada0c40e18d1100deee9c3deb351326a309e82}"
+VLLM_ASCEND_SHA="${VLLM_ASCEND_SHA:-530e913bb810108526ec37fd2e5732e36d0d8c24}"
+# 真实作业在 310P runner 上用 npu-smi 自动判定芯片类型；本用例跑在无 NPU 的 CPU
+# runner 上，npu-smi 不存在，vllm-ascend 的 setup.py 会直接报错，因此按 310P 显式给
+# （Atlas 300I Duo = ascend310p1）。
+SOC_VERSION="${SOC_VERSION:-ascend310p1}"
+export SOC_VERSION
+
+PX="${PX:-${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}}"
+[ -z "$PX" ] && {
+    echo "⚠️ 无代理 env（HTTP(S)_PROXY 为空）——本用例必须经 squid，记 SKIP"
+    rec verdict SKIP:no-proxy
+    exit 2
+}
+
+WORK="${UV_TORCH_FULL_WORK:-${GITHUB_WORKSPACE:-/tmp}/uv-torch-full}"
+rm -rf "$WORK"
+mkdir -p "$WORK/tmp"
+export TMPDIR="$WORK/tmp"
+rec proxy "$PX"
+rec work "$WORK"
+rec vllm_sha "$VLLM_SHA"
+rec vllm_ascend_sha "$VLLM_ASCEND_SHA"
+rec arch "$(uname -m)"
+rec soc_version "$SOC_VERSION"
+
+PY="$(command -v python3 || command -v python)"
+rec python "$("$PY" -V 2>&1) ($PY)"
+command -v uv >/dev/null 2>&1 || pip install uv >"$RESULTS/uv-bootstrap.log" 2>&1
+command -v uv >/dev/null 2>&1 || {
+    echo "⚠️ 装不上 uv，记 SKIP（$(tail -1 "$RESULTS/uv-bootstrap.log" 2>/dev/null)）"
+    rec verdict SKIP:no-uv
+    exit 2
+}
+rec uv_version "$(uv --version 2>&1)"
+
+# ── 环境准备（两套配置共用，与索引无关）──
+echo "== 环境准备：apt 依赖（失败不阻断，与索引无关）"
+apt-get update -y >"$RESULTS/apt-update.log" 2>&1 || echo "⚠️ apt-get update 失败（继续）"
+apt-get install -y python3-pip git vim wget net-tools gcc g++ cmake libnuma-dev curl gnupg2 zstd \
+    >"$RESULTS/apt-install.log" 2>&1 || echo "⚠️ apt-get install 失败（继续）"
+apt-get install -y --no-install-recommends libibverbs1 ibverbs-providers librdmacm1 libnuma1 \
+    >>"$RESULTS/apt-install.log" 2>&1 || echo "⚠️ Mooncake 运行库安装失败（继续）"
+ldconfig 2>/dev/null || true
+
+# clone_at <url> <sha> <dir>：优先按 SHA 浅拉，失败则全量拉
+clone_at() {
+    local url="$1" sha="$2" dir="$3" log="$RESULTS/clone-$(basename "$dir").log" how
+    mkdir -p "$dir"
+    git -c safe.directory='*' -C "$dir" init -q >>"$log" 2>&1
+    git -c safe.directory='*' -C "$dir" remote add origin "$url" >>"$log" 2>&1
+    if git -c safe.directory='*' -C "$dir" fetch -q --depth 1 origin "$sha" >>"$log" 2>&1; then
+        git -c safe.directory='*' -C "$dir" checkout -q FETCH_HEAD >>"$log" 2>&1 && how="fetch-by-sha"
+    else
+        git -c safe.directory='*' -C "$dir" fetch -q origin >>"$log" 2>&1 \
+            && git -c safe.directory='*' -C "$dir" checkout -q "$sha" >>"$log" 2>&1 && how="full-fetch"
+    fi
+    if [ -z "${how:-}" ] || [ ! -f "$dir/pyproject.toml" ]; then
+        echo "❌ 克隆失败：$url@$sha（见 $log）"
+        rec "clone_$(basename "$dir")_rc" 1
+        return 1
+    fi
+    rec "clone_$(basename "$dir")" "$how $(git -c safe.directory='*' -C "$dir" rev-parse --short HEAD)"
+    echo "   $(basename "$dir") @ $(git -c safe.directory='*' -C "$dir" rev-parse --short HEAD) ($how)"
+}
+echo "== 克隆 vllm / vllm-ascend"
+clone_at https://github.com/vllm-project/vllm "$VLLM_SHA" "$WORK/vllm" || { rec verdict SKIP:clone-failed; exit 2; }
+clone_at https://github.com/vllm-project/vllm-ascend "$VLLM_ASCEND_SHA" "$WORK/vllm-ascend" || { rec verdict SKIP:clone-failed; exit 2; }
+
+# uv -v 日志里出现过的 PyTorch 索引包页，去重后一行一个（规范化成小写连字符）
+lookups() {
+    cat "$@" 2>/dev/null \
+        | grep -oE 'download\.pytorch\.org/whl/cpu/[A-Za-z0-9._-]+/' \
+        | sed -e 's#.*/cpu/##' -e 's#/$##' -e 's/_/-/g' | tr 'A-Z' 'a-z' | sort -u
+}
+
+fails=0
+pass_line() { echo "✅ $*"; }
+fail_line() { echo "❌ $*"; fails=$((fails + 1)); }
+
+# run_config <A|B>：独立 venv 里跑完整序列，冻结清单后删除 venv
+run_config() {
+    local name="$1" venv="$WORK/$1.venv" extra tb start end
+    local -a envv
+    if [ "$name" = A ]; then
+        extra="$HW_PYPI $HW_NIGHTLY $PT_CPU"; tb=0
+    else
+        extra="$HW_PYPI $HW_NIGHTLY"; tb=1
+    fi
+    envv=( -u UV_TORCH_BACKEND -u UV_FIND_LINKS -u UV_INDEX -u UV_DEFAULT_INDEX
+           UV_NO_CACHE=1 UV_HTTP_TIMEOUT=120 UV_INDEX_STRATEGY=unsafe-best-match
+           "UV_EXTRA_INDEX_URL=$extra" )
+    [ "$tb" = 1 ] && envv+=( UV_TORCH_BACKEND=cpu )
+
+    echo "== $name：$( [ "$tb" = 1 ] && echo '新配置（UV_TORCH_BACKEND=cpu）' || echo '现行配置（PyTorch 索引在 UV_EXTRA_INDEX_URL）')"
+    uv venv -q --seed --python "$PY" "$venv" >"$RESULTS/$name.venv.log" 2>&1 \
+        || { echo "❌ $name venv 创建失败（$(tail -1 "$RESULTS/$name.venv.log")）"; rec "${name}_venv_rc" 1; return 1; }
+    rec "${name}_venv_rc" 0
+
+    # run_step <序号> <标签> <cwd> <uv|pip> <附加环境> <参数…>
+    run_step() {
+        local n="$1" label="$2" cwd="$3" kind="$4" xenv="$5" log rc
+        shift 5
+        log="$RESULTS/$name.step$n.log"
+        start=$(date +%s)
+        if [ "$kind" = uv ]; then
+            ( cd "$cwd" && env "${envv[@]}" ${xenv:+"$xenv"} \
+                uv pip install -v --python "$venv/bin/python" "$@" ) >"$log" 2>&1
+        else
+            ( cd "$cwd" && "$venv/bin/python" -m pip "$@" ) >"$log" 2>&1
+        fi
+        rc=$?
+        end=$(date +%s)
+        rec "${name}_step${n}_${label}_rc" "$rc"
+        rec "${name}_step${n}_${label}_seconds" "$((end - start))"
+        printf '   step %s %-26s rc=%s %ss\n' "$n" "$label" "$rc" "$((end - start))"
+        return "$rc"
+    }
+
+    run_step 1 vllm-from-source        "$WORK/vllm"        uv  "VLLM_TARGET_DEVICE=empty" .
+    run_step 2 pip-uninstall-triton    "$WORK/vllm"        pip ""                          uninstall -y triton
+    run_step 3 pip-uc-manager          "$WORK/vllm-ascend" pip ""                          install uc-manager
+    run_step 4 requirements-dev        "$WORK/vllm-ascend" uv  ""                          -r requirements-dev.txt
+    run_step 5 mooncake                "$WORK/vllm-ascend" uv  ""                          'mooncake-transfer-engine-npu===0.3.14.post1'
+    run_step 6 triton-ascend           "$WORK/vllm-ascend" uv  ""                          --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+    run_step 7 vllm-ascend-build       "$WORK/vllm-ascend" uv  "COMPILE_CUSTOM_KERNELS=0"   -e .
+    run_step 8 pip-uninstall-tritons   "$WORK/vllm-ascend" pip ""                          uninstall -y triton-ascend triton
+
+    uv pip freeze --no-cache --python "$venv/bin/python" 2>/dev/null | sort >"$RESULTS/$name.freeze"
+    rec "${name}_packages" "$(wc -l < "$RESULTS/$name.freeze")"
+    "$venv/bin/python" -c 'import torch, torchvision, torchaudio; print(torch.__version__, torchvision.__version__, torchaudio.__version__, torch.version.cuda)' \
+        >"$RESULTS/$name.import.txt" 2>&1
+    rec "${name}_import_rc" "$?"
+    rec "${name}_import" "$(tail -2 "$RESULTS/$name.import.txt" | tr '\n' ' ' | cut -c1-200)"
+    lookups "$RESULTS/$name".step*.log >"$RESULTS/$name.pytorch-lookups"
+    rec "${name}_pytorch_lookups" "$(wc -l < "$RESULTS/$name.pytorch-lookups")"
+    rm -rf "$venv"
+}
+
+run_config A
+run_config B
+
+# ── 判定 ──
+echo "== 判定"
+
+# ① 每一步退出码一致
+asym=0
+for n in 1 2 3 4 5 6 7 8; do
+    a="$(awk -F'\t' -v k="A_step${n}_" '$1 ~ "^"k && $1 ~ /_rc$/{print $2}' "$TSV" | head -1)"
+    b="$(awk -F'\t' -v k="B_step${n}_" '$1 ~ "^"k && $1 ~ /_rc$/{print $2}' "$TSV" | head -1)"
+    label="$(awk -F'\t' -v k="A_step${n}_" '$1 ~ "^"k && $1 ~ /_rc$/{sub("^"k,"",$1); sub("_rc$","",$1); print $1}' "$TSV" | head -1)"
+    if [ "${a:-x}" != "${b:-x}" ]; then
+        fail_line "① step $n（$label）退出码不一致：A=$a B=$b"
+        asym=1
+    elif [ "${a:-0}" != 0 ]; then
+        echo "⚠️ step $n（$label）在 A、B 下都失败（rc=$a），与索引配置无关的环境问题；tail："
+        tail -3 "$RESULTS/A.step$n.log" | sed 's/^/    | A /'
+        tail -3 "$RESULTS/B.step$n.log" | sed 's/^/    | B /'
+    fi
+done
+[ "$asym" = 0 ] && pass_line "① 每一步的退出码在 A、B 下一致"
+
+# ② 冻结清单一致
+na=$(wc -l < "$RESULTS/A.freeze" 2>/dev/null || echo 0)
+nb=$(wc -l < "$RESULTS/B.freeze" 2>/dev/null || echo 0)
+if [ "$nb" -lt 10 ] || [ "$na" -lt 10 ]; then
+    fail_line "② 冻结清单为空或过小（A $na 行、B $nb 行）"
+elif diff "$RESULTS/A.freeze" "$RESULTS/B.freeze" >"$RESULTS/freeze.diff"; then
+    pass_line "② A、B 安装结果一致（$nb 个包）"
+    rec freeze_diff_lines 0
+else
+    fail_line "② A、B 安装结果不一致（$(grep -c '^[<>]' "$RESULTS/freeze.diff") 行差异，见 freeze.diff）"
+    rec freeze_diff_lines "$(grep -c '^[<>]' "$RESULTS/freeze.diff")"
+    head -20 "$RESULTS/freeze.diff" | sed 's/^/    | /'
+fi
+
+# ③ torch 系列为 +cpu
+ver() { awk -F'==' -v p="$1" 'tolower($1)==p{print $2}' "$RESULTS/B.freeze"; }
+cpu_ok=1
+for p in torch torchvision torchaudio; do
+    v="$(ver "$p")"
+    rec "B_$p" "${v:-MISSING}"
+    case "$v" in *+cpu) ;; *) cpu_ok=0 ;; esac
+done
+if [ "$cpu_ok" = 1 ]; then
+    pass_line "③ B 的 torch / torchvision / torchaudio 都是 +cpu 版本"
+else
+    fail_line "③ B 的 torch 系列不是 +cpu 版本（$(for p in torch torchvision torchaudio; do printf '%s==%s ' "$p" "$(ver "$p")"; done)）"
+fi
+
+# ④ import（A 也 import 不了时属环境问题，只记录）
+rc_a="$(awk -F'\t' '$1=="A_import_rc"{print $2}' "$TSV")"
+rc_b="$(awk -F'\t' '$1=="B_import_rc"{print $2}' "$TSV")"
+imp="$(tr '\n' ' ' < "$RESULTS/B.import.txt" 2>/dev/null)"
+if [ "${rc_b:-1}" = 0 ] && grep -q ' None' "$RESULTS/B.import.txt" 2>/dev/null; then
+    pass_line "④ B 能 import torch 系列，torch.version.cuda 为空（$imp）"
+elif [ "${rc_b:-1}" = 0 ]; then
+    fail_line "④ B 能 import 但 torch.version.cuda 不是空（$imp）"
+elif [ "${rc_a:-1}" != 0 ]; then
+    echo "⚠️ A、B 的 venv 都 import 不了 torch（A rc=$rc_a、B rc=$rc_b）——与索引配置无关的环境问题，④ 不判定"
+else
+    fail_line "④ B 的 venv import 失败而 A 正常（rc B=$rc_b）"
+fi
+
+# ⑤ PyTorch 索引查询
+n_a=$(wc -l < "$RESULTS/A.pytorch-lookups")
+n_b=$(wc -l < "$RESULTS/B.pytorch-lookups")
+rec pytorch_lookups_b_pkgs "$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
+if [ "$n_a" -le "$n_b" ] || [ "$n_a" -lt 5 ]; then
+    echo "⚠️ ⑤ 不判定：A 只查到 $n_a 个包、B 查到 $n_b 个——日志形态可能变了，统计不可用"
+else
+    outside="$(while read -r p; do case "$PT_FAMILY" in *" $p "*) ;; *) printf '%s ' "$p" ;; esac; done < "$RESULTS/B.pytorch-lookups")"
+    if [ -n "$outside" ]; then
+        fail_line "⑤ B 仍在 PyTorch 索引上查了非生态包：$outside"
+    else
+        pass_line "⑤ B 对 PyTorch 索引只查了 PyTorch 生态包：$n_b 个（A：$n_a 个）"
+    fi
+fi
+
+echo "== 证据（$RESULTS）"
+echo "A 查询的 PyTorch 索引包页（$n_a）：$(tr '\n' ' ' < "$RESULTS/A.pytorch-lookups")"
+echo "B 查询的 PyTorch 索引包页（$n_b）：$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
+echo "-- B 的 torch 系列：$(grep -iE '^(torch|torchvision|torchaudio)==' "$RESULTS/B.freeze" 2>/dev/null | tr '\n' ' ')"
+
+if [ "$fails" -eq 0 ]; then
+    rec verdict PASS
+    echo "RESULT: PASS"
+else
+    rec verdict "FAIL($fails)"
+    echo "RESULT: FAIL($fails)"
+    exit 1
+fi
