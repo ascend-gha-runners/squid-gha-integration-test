@@ -155,10 +155,6 @@ on:
         description: '同名替换实验用仓库（空=token 用户名下 squid-storeid-consistency，自动创建/删除）'
         required: false
         default: ''
-      reply_size:
-        description: '1=启用响应体大小限制验证（>400MB 返回 403 且源站停止；P9，仅 workflow_dispatch）'
-        required: false
-        default: '0'
   pull_request:
     paths:
       - 'test-squid/**'
@@ -557,8 +553,8 @@ jobs:
     # P9：chart 0.1.44 的 squid.replyBodyMaxSize（默认 400MB）验证。
     # 在 runner pod 上起 mock origin，经 pod IP 回源，避免白名单/外部域干扰；
     # 判定 403 ERR_TOO_BIG 且源站在 1MiB 内断开（quick_abort_min/max=0）。
-    # opt-in：reply_size=1 或 only=p9 才跑（默认关闭的集群不会误报）。
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.reply_size == '1' || contains(format(',{0},', inputs.only), ',p9,') || contains(format(',{0},', inputs.only), ',reply-size,')) }}
+    # opt-in：only=p9 或 only=reply-size 才跑（默认关闭的集群不会误报）。
+    if: ${{ github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',p9,') || contains(format(',{0},', inputs.only), ',reply-size,')) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
     steps:
       - uses: actions/checkout@v7
