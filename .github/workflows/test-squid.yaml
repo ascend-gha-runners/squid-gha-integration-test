@@ -424,6 +424,31 @@ jobs:
           path: /tmp/test-squid-results/
           if-no-files-found: warn
 
+  gh-proxy:
+    name: gh-proxy 自身栈验证（O3，绕开 squid 直连）
+    # 只在 workflow_dispatch 提供：PR 事件没有 inputs。
+    # 目标地址用 only 后缀区分（workflow_dispatch 的 input 上限 25，原文件已占满）：
+    #   only=ghproxy        → 默认 GHPROXY_URL（生产域名）
+    #   only=ghproxy-hk001  → 集群内 Service 直连 Pod nginx，且 strict=1
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.only == '' || contains(inputs.only, 'ghproxy') || contains(inputs.only, 'o3')) }}
+    runs-on: ${{ fromJSON(inputs.runner || '["linux-amd64-cpu-2", "gy-006"]') }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 gh-proxy 栈验证
+        env:
+          GHPROXY_STACK_URL: ${{ contains(inputs.only, 'hk001') && 'http://server-service.gh-proxy.svc.cluster.local' || '' }}
+          GHPROXY_STRICT: ${{ contains(inputs.only, 'hk001') && '1' || '0' }}
+        run: bash test-squid/run-suite.sh --mode ghproxy
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-gh-proxy
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
+
   imagebuild:
     name: 镜像构建网络模拟（vllm-ascend 外网面）
     if: ${{ github.event_name == 'pull_request' || inputs.only == '' || contains(format(',{0},', inputs.only), ',b1,') || contains(format(',{0},', inputs.only), ',imagebuild,') }}
