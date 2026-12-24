@@ -72,6 +72,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | P6 | 同/异对象并发是否正确（P6a 阶梯 / P6b 异对象 / P6c 混合工具） | `run-suite.sh --mode concurrency` | test-squid / concurrency、container-concurrency（P6-c） | `ladder` | 全部 sha256 一致、0 错误 |
 | P7 | vLLM 通信模拟（模型下载 + SSE 并发） | `run-suite.sh --mode vllm` | test-squid / vllm、container-vllm（P7-c） | 默认 | 双通道下载 + 8 并发 SSE 全绿 |
 | P8 | 上游通道健康（gh-proxy 延迟 / read_timeout） | `run-suite.sh --mode upstream` | test-squid / upstream | 默认 | p50≤5s（A/B 对照） |
+| P9 | 响应体大小限制：>400MB 返回 403 且源站停止回传 | `run-suite.sh --mode reply-size`（`repro-reply-body-max-size.sh`） | test-squid / reply-size | `only=p9` 或 `reply_size=1` | 403；源站发送 <1MiB 后断开；小对象 200 |
 | K1 | 缓存是否 MISS→HIT | `run-suite.sh --mode function` 的 `cache-hitmiss` | test-squid / function | 默认 | HIT=PASS；无头/全 MISS 仅留档 |
 | K2 | 索引页 15 天 max-age 是否供旧页 | `run-suite.sh --mode stale-index` | test-squid / stale-index | `stale_index=1` | 真实索引页 HIT/`fwd=stale`/Vary mismatch 判红 |
 | K3 | PEP 658 metadata 编码变体是否被缓存毒化 | `run-suite.sh --mode pip-metadata` | test-squid / pip-metadata | `pip_metadata=1` | metadata 出现缓存命中即红 |
@@ -487,6 +488,18 @@ RESULTS=/tmp/pip-metadata bash test-squid/repro-pip-metadata.sh pip
 RESULTS=/tmp/apt-byhash bash test-squid/repro-apt-byhash.sh byhash
 RESULTS=/tmp/apt-byhash bash test-squid/repro-apt-byhash.sh mutable
 ```
+
+### reply-size 组（P9，响应体大小限制；runner 层 only，opt-in）
+
+chart 0.1.44 的 `squid.replyBodyMaxSize` 默认 `400 MB`（Squid 按 2^20 解析）。
+脚本在 runner pod 上起 mock origin，用 pod IP 访问（不在白名单），经 squid 请求：
+
+- `/small`：返回 200，证明链路正常；
+- `/over`：声明 `Content-Length = 400MiB + 1`，源站慢速发送；客户端应收到
+  403 `ERR_TOO_BIG`，源站应在 1MiB 内出现 BrokenPipe/ConnectionReset 并停止
+  （`quick_abort_min/max=0`）。若源站继续发送到 2MiB 上限，判 **FAIL**。
+
+触发：`gh workflow run test-squid.yaml -f reply_size=1`（或 `-f only=p9`）。
 
 ## 结论口径
 

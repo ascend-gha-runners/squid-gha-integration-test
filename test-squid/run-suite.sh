@@ -19,6 +19,8 @@
 #                      2026-11-04 gy-006 checkout 事故；独立脚本 repro-gitcdn-unsynced-sha.sh）
 #       apt-byhash  —— apt by-hash 索引长缓存（内容寻址不可变对象，deny 内用
 #                      !by_hash 排除例外；chart 0.1.31 / PR #2746，META R24）
+#       reply-size  —— 响应体大小限制（>400MB 返回 403，quick_abort 后源站停止；
+#                      chart 0.1.44，repro-reply-body-max-size.sh）
 #
 # 用法：
 #   bash test-squid/run-suite.sh --mode function
@@ -2135,6 +2137,12 @@ elif [ "$MODE" = "apt-byhash" ]; then
     run_timed apt-byhash-immut    "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" immutable
     run_timed apt-byhash-hit      "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" byhash
     run_timed apt-byhash-mutable  "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" mutable
+elif [ "$MODE" = "reply-size" ]; then
+    # P9：reply_body_max_size（默认 400MB）超限 403 + 源站停止回传。
+    # mock origin 在 runner pod 上，经 squid 回源到 pod IP（不在白名单）。
+    run_timed env-snapshot        "$LAYER" env-snapshot
+    run_timed meta-trace          "$LAYER" meta-trace
+    run_timed reply-size          "$LAYER" env RESULTS="$RESULTS_DIR/reply-size" bash "$SCRIPT_DIR/repro-reply-body-max-size.sh"
 elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # gy-006 专属：runner gitconfig 的 insteadOf 把 github.com 改写到集群内 git-cdn
     # （.svc.cluster.local 在 NO_PROXY 内，流量不经 squid）。缺陷：客户端带 Basic
@@ -2146,7 +2154,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | reply-size）" >&2
     exit 2
 fi
 
