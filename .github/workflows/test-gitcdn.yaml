@@ -15,6 +15,10 @@ name: test-gitcdn
 #
 # 需要 contents: write（建/删临时 ref）。
 #
+# 另含「上游矩阵」job（gitcdn-upstreams，G7）：同一组断言 × 每个已部署上游。
+#   默认只跑 gy-006 的 github + gitcode；atomgit/gitee/codehub 的实例在别的集群，
+#   需用 upstream_bases 传对应 Service 基址，否则该行记 SKIP。
+#
 # 另含「最新 commit 滚动校验」job（gitcdn-latest）：
 #   每 30 分钟（schedule）对 ascend-ci-deployment#2048 的构建仓及其依赖仓，
 #   ① 先取上游最新 commit（真值），② 再经 git-cdn fetch 默认分支 HEAD 并 checkout，
@@ -39,11 +43,27 @@ on:
         required: false
         default: ''
         type: string
+      upstreams:
+        description: '上游矩阵：空格分隔的上游（github gitcode atomgit gitee codehub）；空 = 不跑'
+        required: false
+        default: ''
+        type: string
+      upstream_repos:
+        description: '矩阵仓库覆盖：逗号分隔 owner/repo，如 gitcode=cann/catlass'
+        required: false
+        default: ''
+        type: string
+      upstream_bases:
+        description: '矩阵基址覆盖：逗号分隔，如 atomgit=http://<svc>:8000/（其他集群的实例）'
+        required: false
+        default: ''
+        type: string
 
   pull_request:
     paths:
       - 'test-squid/repro-gitcdn-unsynced-sha.sh'
       - 'test-squid/repro-gitcdn-latest.sh'
+      - 'test-squid/repro-gitcdn-upstream-matrix.sh'
       - '.github/workflows/test-gitcdn.yaml'
 
 permissions:
@@ -128,4 +148,44 @@ jobs:
         with:
           name: test-gitcdn-latest
           path: /tmp/test-squid-results/
+          if-no-files-found: warn
+
+  # 上游矩阵：同一组断言 × 每个已部署上游（github/gitcode/atomgit/gitee/codehub）。
+  # 背景见 git-cache-http-server#58 CAP-07：各上游 HTTP 行为不同，不能用单个仓库代表全部。
+  # 默认只跑 gy-006 的 github + gitcode；其他集群实例用 upstream_bases 覆盖基址。
+  gitcdn-upstreams:
+    name: git-cdn 上游矩阵
+    if: ${{ inputs.upstreams != '' }}
+    runs-on: ${{ fromJSON(inputs.runner || '["linux-amd64-cpu-2", "gy-006"]') }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 跑上游矩阵
+        env:
+          UPSTREAMS: ${{ inputs.upstreams }}
+          REPOS_OVERRIDE: ${{ inputs.upstream_repos }}
+          BASES_OVERRIDE: ${{ inputs.upstream_bases }}
+        run: bash test-squid/repro-gitcdn-upstream-matrix.sh
+
+      - name: 写入 Step Summary
+        if: always()
+        run: |
+          {
+            echo "## git-cdn 上游矩阵"
+            echo "| id | 上游 | 用例 | 结论 | 耗时(s) | 备注 |"
+            echo "|---|---|---|---|---|---|"
+            awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6}' \
+              /tmp/test-gitcdn-upstreams/upstreams.tsv 2>/dev/null \
+              || echo "| - | - | - | - | - | 无结果 |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-gitcdn-upstreams
+          path: /tmp/test-gitcdn-upstreams/
           if-no-files-found: warn
