@@ -79,7 +79,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | K5 | GitCode LFS/Release CDN 的 store_id 去 query 缓存键 | `repro-lfs-storeid.sh` | test-squid / lfs-storeid | `lfs_store_id=1`（单跑 `only=k5`） | 第二发不同签名命中=PASS；任一 phase FAIL 判红 |
 | K6 | MISS p95 假慢（broker 长轮询顶爆口径） | `repro-miss-p95.sh` | test-squid / miss-p95、container-miss-p95（K6-c） | 默认 | 全量 p95 落 hold 区间且排除 poll 后健康 |
 | W1 | 13 条透明重写规则是否同构 | `run-suite.sh --mode parity` | test-squid / parity | 默认（`stale_strict`） | 规则签名 + 负样本全绿 |
-| W2 | gitcode.com → 缓存后端 insteadOf 是否生效并有缓存收益 | `run-suite.sh --mode gitcode --container` | test-squid / gitcode | `gitcode=1`、`gitcode_backend` | 重写生效 + 第二次 clone 命中缓存 |
+| W2 | gitcode.com/atomgit.com → 缓存后端 insteadOf 是否生效并有缓存收益 | `run-suite.sh --mode gitcode --container` | test-squid / gitcode | `gitcode=1`、`gitcode_backend`、`gitcode_repo` | 重写生效 + 第二次 clone 命中缓存 |
 | W3 | no_proxy × CA 注入矩阵（排他/union/追加、直连域绕行） | `run-suite.sh --mode cabundle` | test-squid / cabundle、container-cabundle（W3-c） | 默认（`bundle_fix`、`np_strict`） | TLS-FAIL / NO_PROXY-MISS 判红 |
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
@@ -348,7 +348,7 @@ OBS 分支（规则 11 把 OBS 划入不重写范围），实际命中规则 12�
 - 根修方向：平台侧把 `squid-ca.pem` 换成 bundle（squid CA + 公共根拼接），
   让排他/union/追加三种语义全部自洽；runner 层 bootstrap 装齐后同格预期同红
 
-### gitcode 组（缓存后端，R21，容器层 opt-in）
+### gitcode/atomgit 组（缓存后端，R21，容器层 opt-in）
 
 触发：`gh workflow run test-squid.yaml --ref main -f runner='["<label>"]' -f gitcode=1`
 （仅 `workflow_dispatch` 且 `gitcode=1` 时运行，常规 run 不含该 job）。
@@ -360,17 +360,26 @@ runner 容器没有这条重写。
 | 后端 | 集群/runner | 重写目标 |
 |---|---|---|
 | `smart-git-proxy`（默认） | gy-005 `linux-amd64-cpu-8-gy005`（PR #2236） | `http://smart-git-proxy-service.smart-git-proxy.svc.cluster.local:8080/gitcode.com/` |
-| `git-cdn-gitcode` | gy-006 `linux-aarch64-cpu-2-gitcdn-test`（仓库 vllm-ascend，PR #2237）及已完成改造的生产集群 | `http://git-cdn-service.git-cdn-gitcode.svc.cluster.local:8000/` |
+| `git-cdn-gitcode` | gy-006 `linux-aarch64-cpu-2-gitcdn-test`（仓库 vllm-ascend，PR #2237）及已完成改造的生产集群；gy-006 org 级 `linux-amd64-cpu-2` 已注入 `atomgit.com` → `git-cdn-gitcode`（https://github.com/opensourceways/ascend-ci-deployment/pull/3578） | `http://git-cdn-service.git-cdn-gitcode.svc.cluster.local:8000/` |
 
 脚本不硬编码 `/gitcode.com` 前缀段：从 `git ls-remote --get-url` 展开结果剥掉仓库路径反推基址，
 因此两种形态共用一套断言。`-f gitcode_direct=1` 跳过重写断言、直接打后端基址，
 用于目标 runner 无法派发（如 vllm-ascend 的 Actions 被禁用）时验证**缓存服务本身**。
+`-f gitcode_repo=` 可覆盖目标仓库 URL（默认 `https://gitcode.com/cann/catlass.git`）；
+`atomgit.com` 与 `gitcode.com` 同平台、复用同一 `git-cdn-gitcode` 后端，验证 AtomGit 重写时：
+
+```bash
+gh workflow run test-squid.yaml --ref main \
+  -f runner='["linux-amd64-cpu-2", "gy-006"]' \
+  -f only=w2 -f gitcode=1 -f gitcode_backend=git-cdn-gitcode \
+  -f gitcode_repo='https://atomgit.com/cann/catlass.git'
+```
 
 | 阶段 | 内容 | 判定 | 规则 |
 |---|---|---|---|
 | `gitcode-config` | 打印全局 `url.*.insteadOf`，用 `git ls-remote --get-url` 展开目标 URL 并反推基址 | 基址 == `GITCODE_PROXY` = PASS；未重写/指向本机 = FAIL（`GITCODE_STRICT=1`，job 固定开启）；`GITCODE_DIRECT=1` 时只留档 | R21 |
 | `gitcode-refs-probe` | 对 `<base>/<repo>/info/refs?service=git-upload-pack` 连发两次，抓状态码、耗时与缓存类响应头（`Cache-Status`/`X-Cache`/`Age`） | 200 且响应非空 = PASS；不可达 / 非 git 服务 = FAIL | R21 |
-| `gitcode-clone-hitmiss` | 同一 gitcode 仓库 `git clone --depth 1` 两遍，`GIT_TRACE_CURL` 取证实际对端主机 | 两遍成功且 trace 含后端主机 = 路由 PASS；二遍命中缓存头 / 耗时 ≤70% / 两遍均 ≤5s 任一成立 = 缓存 PASS；否则 FAIL | R21 |
+| `gitcode-clone-hitmiss` | 同一目标仓库 `git clone --depth 1` 两遍，`GIT_TRACE_CURL` 取证实际对端主机 | 两遍成功且 trace 含后端主机 = 路由 PASS；二遍命中缓存头 / 耗时 ≤70% / 两遍均 ≤5s 任一成立 = 缓存 PASS；否则 FAIL | R21 |
 
 说明：该链路属 `.svc.cluster.local`（在 NO_PROXY 内）直连，**不经过 squid**，
 故本组不跑 `meta-trace`；结论只代表缓存后端（smart git proxy / git-cdn）的行为。

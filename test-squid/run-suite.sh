@@ -1702,14 +1702,20 @@ ib-ascend-obs() {
 }
 
 # =============================================================================
-# gitcode 组阶段（smart git proxy 缓存验证，R21）
+# gitcode/atomgit 组阶段（缓存后端 insteadOf 重写验证，R21）
 #   前提：pod postStart 往 /root/.gitconfig 追加
 #     [url "http://smart-git-proxy-service.smart-git-proxy.svc.cluster.local:8080/gitcode.com/"]
 #         insteadOf = https://gitcode.com/
+#   或 git-cdn-gitcode：
+#     [url "http://git-cdn-service.git-cdn-gitcode.svc.cluster.local:8000/"]
+#         insteadOf = https://gitcode.com/
+#         insteadOf = https://atomgit.com/
+#   atomgit.com 与 gitcode.com 同平台、复用同一 git-cdn-gitcode 后端；GITCODE_REPO 可
+#   指向任一域名（默认 gitcode.com），脚本按 URL 解析仓库路径与期望后端基址。
 #   该 service 属 .svc.cluster.local（在 NO_PROXY 内）→ 直连绕开 squid，
-#   缓存由 smart git proxy 自己负责。本组只回答三个问题：
-#     ① 重写是否生效（git ls-remote --get-url 展开后是否指向 proxy）
-#     ② 拉取是否真的走 proxy（GIT_TRACE_CURL 里的 Host/请求行）
+#   缓存由后端自己负责。本组只回答三个问题：
+#     ① 重写是否生效（git ls-remote --get-url 展开后是否指向后端）
+#     ② 拉取是否真的走后端（GIT_TRACE_CURL 里的 Host/请求行）
 #     ③ 重复拉取是否命中缓存（二遍耗时 / 缓存响应头）
 #   注意：本组流量【不应】经过 squid，故不跑 meta-trace。
 # =============================================================================
@@ -1731,7 +1737,8 @@ GITCODE_CLONE_MODE="${GITCODE_CLONE_MODE:-full}"
 # 目标仓库不含 LFS 时记 SKIP，可指向真实 LFS 仓库（如模型/权重仓库）再验。
 GITCODE_LFS_REPO="${GITCODE_LFS_REPO:-}"
 
-_gitcode_repo_path() { printf '%s' "${GITCODE_REPO#*gitcode.com}"; }   # /cann/catlass.git
+_gitcode_repo_path() { printf '%s' "$GITCODE_REPO" | sed -E 's#^https?://[^/]+##'; }   # /cann/catlass.git
+_gitcode_repo_origin() { printf '%s' "$GITCODE_REPO" | sed -E 's#^(https?://[^/]+).*#\1#'; }
 _gitcode_proxied_url() { git ls-remote --get-url "$GITCODE_REPO" 2>/dev/null; }
 _gitcode_norm() { printf '%s' "${1%/}"; }
 # 本次实际访问的起点：direct 用 GITCODE_PROXY；否则从 insteadOf 展开结果剥掉仓库路径
@@ -1742,8 +1749,8 @@ _gitcode_base() {
     case "$u" in
         *"$path")
             u=$(_gitcode_norm "${u%"$path"}")
-            # 展开后仍指向 gitcode.com 本体 = 未重写，不能拿它当缓存后端去探测
-            origin=$(_gitcode_norm "${GITCODE_REPO%"$path"}")
+            # 展开后仍指向仓库原站本体 = 未重写，不能拿它当缓存后端去探测
+            origin=$(_gitcode_repo_origin)
             [ "$u" = "$origin" ] && return 1
             printf '%s' "$u"
             ;;
@@ -1764,7 +1771,7 @@ gitcode-config() {
     base=$(_gitcode_base) || base=""
     echo "重写起点: ${base:-<未解析>}（期望 $(_gitcode_norm "$GITCODE_PROXY")）"
     if [ "$base" = "$(_gitcode_norm "$GITCODE_PROXY")" ]; then
-        echo "✅ gitcode.com 已重写到缓存后端 $base"
+        echo "✅ $(_gitcode_repo_origin) 已重写到缓存后端 $base"
         return 0
     fi
     echo "⚠️ 未重写到 $(_gitcode_norm "$GITCODE_PROXY")（postStart 未生效 / 该 runner 未注入）"
@@ -1898,7 +1905,7 @@ gitcode-lfs() {
     local base repo path url host d1 d2 ep t1 t2 s e n obj sz1 sz2 oid obj_url ohost obj_via_cache
     base=$(_gitcode_base) || { echo "⚠️ 无法解析缓存后端基址，跳过 LFS（见 gitcode-config）"; return 2; }
     repo="${GITCODE_LFS_REPO:-$GITCODE_REPO}"
-    path="${repo#*gitcode.com}"
+    path=$(printf '%s' "$repo" | sed -E 's#^https?://[^/]+##')
     url="${base}${path}"
     host="${base#*://}"; host="${host%%/*}"
     echo "LFS 目标: $url（对端 $host）"
