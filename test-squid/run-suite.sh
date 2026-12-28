@@ -840,12 +840,19 @@ ck_git_rewrite() {
 
 rewrite-parity() {
     # 策略自探测（R12 范围注记）：CN 出口集群配置镜像重写；HK 等海外出口
-    # 集群策略为 origin 直连（不重写）。crates config.json 的 api/v1/crates
-    # 是唯一无歧义的镜像特征（origin config.json 上不存在），以它判定策略。
-    local policy_code REWRITE_POLICY=rewrite
-    policy_code=$(curl -sS -L --max-time 60 -o "$RESULTS_DIR/parity-policy.json" -w '%{http_code}' \
+    # 集群策略为 origin 直连（不重写）；fallbackProxy 集群保留原始 URL 但经
+    # sidecar 走镜像，由响应头 X-Fallback-Proxy 识别。无该头时用 crates
+    # config.json 的 api/v1/crates（镜像特征，origin 上不存在）区分 rewrite/direct。
+    # 策略探测顺序：fallbackProxy 的显式响应头（X-Fallback-Proxy）→ crates config.json 镜像特征
+    # → direct。fallback 模式保留原始 URL 但经 sidecar 走镜像，行为按 rewrite 策略断言。
+    local policy_code REWRITE_POLICY=rewrite policy_hdr="$RESULTS_DIR/parity-policy.hdr"
+    policy_code=$(curl -sS -L --max-time 60 -D "$policy_hdr" -o "$RESULTS_DIR/parity-policy.json" -w '%{http_code}' \
         "https://index.crates.io/config.json" 2>>"$RESULTS_DIR/parity.log")
-    grep -q 'api/v1/crates' "$RESULTS_DIR/parity-policy.json" 2>/dev/null || REWRITE_POLICY=direct
+    if grep -qi '^x-fallback-proxy: *1' "$policy_hdr" 2>/dev/null; then
+        REWRITE_POLICY=fallback
+    elif ! grep -q 'api/v1/crates' "$RESULTS_DIR/parity-policy.json" 2>/dev/null; then
+        REWRITE_POLICY=direct
+    fi
     echo "--- 重写策略探测：$REWRITE_POLICY（config.json GET=$policy_code）---"
 
     echo "--- 规则1/12 pypi → repo.huaweicloud.com/repository/pypi（索引+对象域）---"
@@ -900,6 +907,8 @@ rewrite-parity() {
     # R15 守卫位：rewrite 策略下镜像特征必须在，direct 策略下镜像特征必须不在
     if [ "$REWRITE_POLICY" = direct ]; then
         ck_get_inv crates-config-guard https://index.crates.io/config.json 200 'api/v1/crates'
+    elif [ "$REWRITE_POLICY" = fallback ]; then
+        ck_get crates-config-guard https://index.crates.io/config.json 200 '' 'static\.crates\.io/crates'
     else
         ck_get crates-config-guard https://index.crates.io/config.json 200 '' 'api/v1/crates'
     fi

@@ -198,13 +198,16 @@ gy-006 的 squid 启用 `url_rewrite_program`：客户端零镜像配置，官�
 不可用——R13 环境边界）；脚本内唯一显式镜像 URL 是负样本（R14）。
 
 **重写策略自适应**（R12 范围注记）：镜像重写是 CN 出口集群的策略；HK 等海外
-出口集群直连 origin 更快，**不配置重写属正常**。parity 用 crates `config.json`
-的 `api/v1/crates`（唯一无歧义的镜像特征，origin 上不存在）自探测本集群策略：
+出口集群直连 origin 更快，**不配置重写属正常**。parity 优先用 fallback sidecar 的
+`X-Fallback-Proxy: 1` 响应头识别 `fallback` 策略；无该头时用 crates `config.json`
+的 `api/v1/crates`（镜像特征，origin 上不存在）区分 rewrite / direct：
 
 - `rewrite`（CN）：`crates-config-guard` 正向断言——镜像特征必须在（模板漂移报警位，R15）
 - `direct`（HK）：`crates-config-guard` 反向断言——镜像特征必须**缺席**（谁错误地
   给海外集群加了重写照样红）；其余检查点保持正向（验证直连内容完整性，魔数/共享
   签名对 origin 同样成立）
+- `fallback`（https://github.com/opensourceways/ascend-ci-deployment/pull/3499 全源回退代理）：`crates-config-guard` 正向断言 dl 已改写为
+  `static.crates.io/crates`；其余按 rewrite 策略断言（conda→nju、git-cdn 302 等）
 
 | 检查点 | 规则 | 判定（状态码 + 魔数/内容签名） |
 |---|---|---|
