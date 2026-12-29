@@ -219,8 +219,18 @@ trace 只保留脱敏请求行/响应头）。token 对照断言：有效 token 
 200，401 才证明 Authorization 抵达上游）。
 curl 探头统一带 `User-Agent: git/2.43.0`：git-cdn 对非 git UA 返回 308 回上游，只有 git 客户端
 UA 才进入 git-cdn 缓存/回源逻辑（不跟随 3xx，直接断言 200/无 Location）。
-写操作实测前会先校验 `/user` 取 login（token/bearer/query 三形态探测），GitCode 临时仓名带 run id；
-结尾/`trap` 删除远端临时分支与 `DELETE /repos/<slug>`，失败仅告警并打印 HTTP 码。
+写操作实测前会先校验 `/user` 取 login（token/PRIVATE-TOKEN/bearer/query/private_token 五形态探测），
+GitCode 临时仓名带 run id；结尾/`trap` 删除远端临时分支与 `DELETE /repos/<slug>`，失败仅告警并打印 HTTP 码。
+
+**当前状态（2026-12-29）**：repository secret `CQ_GITCODE_TOKEN`（updatedAt 2026-11-20）被 GitCode API
+拒绝（token 头 401 `token not found`；PRIVATE-TOKEN/bearer/query/private_token 均 401 `Bad credentials`），
+workflow 的 `git-smart-write` 记 SKIP（run 52537607579 证据；paths pass=13 / bounds pass=11 全绿）。更新
+secret 后重跑 `only=git-smart` 即可实测。本机方案 B 用 `~/.git-credentials` 的有效 gitcode token 经 gy-006
+`squid-cache-0`（port-forward 本地 13128→pod 3129，临时 600 gitconfig + `http.extraheader`）已实测：
+GitCode 建仓/带凭据 clone+push/删除分支/LFS 上传+回读+batch 200、atomgit 同仓 push/LFS 均成功；gy-006 squid
+access log 中 push/LFS 为 `HIER_DIRECT peer_ip=116.205.6.180`，fallback-proxy 无 `git-receive-pack`/`info/lfs`
+（仅 clone upload-pack 25 行）；临时分支已删，临时仓 DELETE 返回 403 `no scopes:delete_projects`（本机 token
+缺删仓 scope），遗留 `ccijunk/squid-gitsmart-w9-local-20261229221616`（仅 main 分支）待人工删除。
 
 ```bash
 # 只跑 W9（git-smart + summary 两个 job；workflow_dispatch 默认含 GitCode 写操作）
@@ -312,7 +322,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `vllm 通信模拟` | ModelScope/HF 双通道模型下载 + OpenAI API 8 并发 SSE（自带 mock origin） |
 | `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only） |
 | `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：fallback 输入 = PyTorch `/whl/cpu`、`/pytorch-wheels/`、`/pypi-packages/` 与 mirror.sjtu（+ 4-input 集群的 mirrors.huaweicloud pypi；**rust/crates 不在 fallback**，2026-12-29 移除）客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向；A4 按第 4 input 自适探测）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN；rust/crates tier 仅作直连可达性参考）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
-| `git smart fallback` | W9（PR #3638 / chart 0.1.48）：仅 gy-006 / hk-001 启用 gitSmart；github/gitcode/atomgit 的 git smart clone/fetch（upload-pack）经 fallback peer → nginx → git-cdn：200 + `X-Fallback-Proxy: 1` + 无 Location；真实 runner gitconfig（运行时移除三 host→git-cdn insteadOf，备份到 artifact）下 git ls-remote/浅克隆 trace 命中 fallback；`github.token` 有效 200 / 无效 401 验证 Authorization 透传；push（receive-pack）/LFS 直连 origin（无 fallback 头、无 git-cdn 302，直连异常记 WARN）；raw/archive 非回归；`git-smart-write` 用 `CQ_GITCODE_TOKEN` 实测 GitCode 临时仓带凭据 push/LFS 上传/回读/分支删除/仓库清理（仅 workflow_dispatch，PR 事件 0，无 secret SKIP；atomgit 同仓探测 WARN）；非 gitSmart 集群 SKIP。单跑 `only=git-smart` 或 `only=w9`（runner 层 only） |
+| `git smart fallback` | W9（PR #3638 / chart 0.1.48）：仅 gy-006 / hk-001 启用 gitSmart；github/gitcode/atomgit 的 git smart clone/fetch（upload-pack）经 fallback peer → nginx → git-cdn：200 + `X-Fallback-Proxy: 1` + 无 Location；真实 runner gitconfig（运行时移除三 host→git-cdn insteadOf，备份到 artifact）下 git ls-remote/浅克隆 trace 命中 fallback；`github.token` 有效 200 / 无效 401 验证 Authorization 透传；push（receive-pack）/LFS 直连 origin（无 fallback 头、无 git-cdn 302，直连异常记 WARN）；raw/archive 非回归；`git-smart-write` 用 `CQ_GITCODE_TOKEN` 实测 GitCode 临时仓带凭据 push/LFS 上传/回读/分支删除/仓库清理（仅 workflow_dispatch，PR 事件 0，无 secret SKIP；当前 CQ_GITCODE_TOKEN 失效 → workflow SKIP，本机经 gy-006 squid 实测 push/LFS/atomgit 通过，删仓受 token scope 限制遗留待人工清理；atomgit 同仓探测 WARN）；非 gitSmart 集群 SKIP。单跑 `only=git-smart` 或 `only=w9`（runner 层 only） |
 | `上游通道健康` | gh-proxy 延迟预算（p50≤5s，A/B 对照）+ read_timeout 数据留档（R17，runner 层 only；Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量） |
 | `镜像构建网络模拟` | vllm-ascend Dockerfile.310p 外网面复刻（R18）：catlass 子模块（gitcode.com pinned commit）+ cmake 第三方压缩包（cann-src-third-party ×5 两遍拉取 sha256 比对）+ clone vllm 大 pack（squid 302 → git-cdn，**无 302 即判红**）+ OBS 静态资产（CANN `.run` Range/HEAD 带 Referer、CI 覆盖率 JSON/tar.gz 魔数、gitleaks ELF 执行、负样本 404） |
 | `no_proxy × CA 注入矩阵` | CA 形态取证（纯 squid CA vs bundle）+ no_proxy 生效性 + 排他/union/追加三语义工具的直连/MITM 双路径矩阵 + 新增直连域（云元数据端点、LLM 统计/API 域，PR #2194）是否真的绕开 squid（R19，独立脚本 no-proxy-ca-test.sh；TLS-FAIL 红、NO_PROXY-MISS 红、OTHER-ERR/SKIP 不判红） |

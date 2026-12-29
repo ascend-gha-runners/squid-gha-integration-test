@@ -2136,7 +2136,9 @@ gs_write_cleanup() {
             if [ "$code" = "200" ] || [ "$code" = "204" ] || [ "$code" = "404" ]; then
                 echo "清理：删除临时仓库 $GS_WRITE_SLUG HTTP $code"
             else
-                echo "⚠️ 清理：删除临时仓库 $GS_WRITE_SLUG 失败 HTTP $code（未掩盖主结果，请手工核对）"
+                local emsg
+                emsg=$(gs_gc_errmsg 2>/dev/null || true)
+                echo "⚠️ 清理：删除临时仓库 $GS_WRITE_SLUG 失败 HTTP $code${emsg:+（$emsg）}（未掩盖主结果，请手工核对；需 delete_projects scope）"
             fi
         fi
         rm -rf "$GS_WRITE_WORK"
@@ -2307,7 +2309,7 @@ git-smart-write() {
     trap 'gs_write_cleanup; exit 130' INT TERM
 
     echo "--- F. GitCode API 认证与临时仓库准备 ---"
-    for mode in token private-token bearer query private-query; do
+    for mode in private-token bearer query private-query token; do
         GS_GC_MODE="$mode"
         code=$(gs_gc_call GET /user); [ -n "$code" ] || code=000
         login=$(gs_gc_field login)
