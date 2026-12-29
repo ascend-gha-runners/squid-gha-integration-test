@@ -72,6 +72,10 @@ on:
         description: '只跑指定用例（逗号分隔的编号或 job id，如 k5、lfs-storeid、w8、fallback、w9 或 git-smart；空=全跑）'
         required: false
         default: ''
+      git_smart_write:
+        description: '1=启用 GitCode 带凭据 push/LFS 写操作实测（需 secret CQ_GITCODE_TOKEN；PR 事件恒不跑；无 secret 记 SKIP）'
+        required: false
+        default: '1'
       ladder:
         description: '并发度阶梯（空格分隔）'
         required: false
@@ -400,7 +404,11 @@ jobs:
     # 头、无 git-cdn 302）。用例分两 phase：git-smart-paths（三 host GET + 真实 git
     # ls-remote/浅克隆 + Authorization 200/401 对照）与 git-smart-bounds（push/LFS 负向 +
     # raw/archive 非回归）。非 gitSmart 集群（旧 gitCdn 302 / 无 fallback 头）两 phase 均
-    # exit 2 → run_timed 记 SKIP、job 绿，避免其他集群误红。
+    # exit 2 → run_timed 记 SKIP、job 绿，避免其他集群误红。第三 phase git-smart-write：
+    # 用 repository secret CQ_GITCODE_TOKEN 真实建临时仓做 GitCode 带凭据 push/LFS 上传/
+    # 回读/分支删除/仓库清理（默认 git_smart_write=1；PR 事件恒 0；无 secret 记 SKIP）；
+    # 写操作前在真实 runner gitconfig 上移除三 host→git-cdn 的 insteadOf（备份到 artifact，
+    # 不 patch 集群模板）。
     if: ${{ github.event_name == 'pull_request' || inputs.only == '' || contains(format(',{0},', inputs.only), ',w9,') || contains(format(',{0},', inputs.only), ',git-smart,') }}
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-amd64-cpu-2", "gy-006"]' || inputs.runner) }}
     timeout-minutes: 45
@@ -411,6 +419,10 @@ jobs:
         env:
           # 仅经 env 传给脚本做 Authorization 200/401 对照断言；脚本不打印 token
           TEST_GITHUB_TOKEN: ${{ github.token }}
+          # 仅经 env 传给脚本做 GitCode 写操作实测；脚本不打印/不落 artifact
+          GIT_SMART_GITCODE_TOKEN: ${{ secrets.CQ_GITCODE_TOKEN }}
+          # 写操作默认 workflow_dispatch 开启；PR 事件恒关闭（避免每次 PR 建临时仓）
+          GIT_SMART_WRITE: ${{ github.event_name == 'pull_request' && '0' || inputs.git_smart_write }}
         run: bash test-squid/run-suite.sh --mode git-smart
 
       - name: 上传结果
