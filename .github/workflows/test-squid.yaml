@@ -390,8 +390,9 @@ jobs:
 
   git-smart:
     name: git smart fallback（W9）
-    # ascend-ci-deployment PR #3638 / chart 0.1.47 回归守卫：仅 gy-006 / hk-001 启用
-    # squid.fallbackProxy.gitSmart（同时关闭 urlRewrite.gitCdn 302）。github/gitcode/
+    # ascend-ci-deployment PR #3638 / chart 0.1.48 回归守卫：仅 gy-006 / hk-001 启用
+    # squid.fallbackProxy.gitSmart（github/gitcode 双开关，两集群都开；同时关闭
+    # urlRewrite.gitCdn 302）。github/gitcode/
     # atomgit 的 git smart clone/fetch（仅 upload-pack 端点：info/refs?service=git-upload-pack
     # 与 git-upload-pack）经 fallback peer → 同 Pod nginx → git-cdn/git-cdn-gitcode，
     # 响应 200 + X-Fallback-Proxy: 1、无 Location；客户端 Authorization 原样透传（git-cdn

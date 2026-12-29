@@ -311,9 +311,9 @@ DPO `/pypi-packages/` 403）。
 
 ### git smart fallback 组（squid.fallbackProxy.gitSmart，W9）
 
-被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3638 （chart 0.1.47）。
-仅 gy-006 / hk-001 启用 `squid.fallbackProxy.gitSmart`（github / gitcode 两个开关；gy-006
-两个都开），同时关闭 `urlRewrite.gitCdn` 302。行为契约：
+被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3638 （chart 0.1.48；
+`squid.fallbackProxy.gitSmart` 拆成 github / gitcode 双开关，gy-006 两个都开、hk-001 亦启用，
+同时关闭 `urlRewrite.gitCdn` 302；gy-006 实测 revision 172）。行为契约：
 
 - 正向：`github.com` / `gitcode.com` / `atomgit.com` 的 git smart HTTP clone/fetch（**仅
   upload-pack 端点**：`GET/HEAD .../info/refs?service=git-upload-pack` 与
@@ -332,6 +332,11 @@ DPO `/pypi-packages/` 403）。
 fallback 头判 FAIL。仓库可用 `GIT_SMART_GITHUB_REPO` / `GIT_SMART_GITCODE_REPO` /
 `GIT_SMART_ATOMGIT_REPO` / `GIT_SMART_HOSTS` 覆盖（默认：github 用本仓库
 `ascend-gha-runners/squid-gha-integration-test`；gitcode 与 atomgit 用 `cann/catlass`）。
+
+curl 探头统一带 `User-Agent: git/2.43.0`：git-cdn 的 `redirect_browsers()` 对不含 `git` 的 UA
+返回 308 跳回上游（gy-006 实测 curl 默认 UA 下三 host 均 308 + `X-Fallback-Proxy: 1`，
+Location 指向上游而非 git-cdn；非 gitSmart 旧配置下仍为 302→git-cdn 或直接 200 无头）；
+只有 UA 含 `git` 才进入 git-cdn 的缓存/回源逻辑。curl 不跟随 3xx，直接对 200/无 Location 断言。
 
 **A/B/C 正向（`git-smart-paths`）**：
 

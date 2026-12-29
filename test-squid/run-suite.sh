@@ -1503,8 +1503,9 @@ fallback-tiers() {
 # =============================================================================
 # git smart fallback 组（squid.fallbackProxy.gitSmart，W9）
 #
-# 被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3638（chart 0.1.47；
-# gy-006 / hk-001 启用 squid.fallbackProxy.gitSmart，同时关闭 urlRewrite.gitCdn 302）。
+# 被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3638（chart 0.1.48；
+# gitSmart 拆成 github / gitcode 两个开关，gy-006 两个都开、hk-001 亦启用；两集群同时
+# 关闭 urlRewrite.gitCdn 302）。
 # 行为契约：
 #   正向：github.com / gitcode.com / atomgit.com 的 git smart HTTP clone/fetch
 #     （仅 upload-pack：GET/HEAD .../info/refs?service=git-upload-pack 与
@@ -1569,12 +1570,15 @@ gs_b64() {
 }
 
 gs_http() {  # gs_http <timeout> <attempts> <hdr> <body> <url> [curl args...] —— 不跟随 3xx，stdout 输出 http_code
+    # 统一带 git 客户端 UA：git-cdn 的 redirect_browsers() 对不含 "git" 的 UA 返回 308 跳回
+    # 上游（gy-006 实测 curl 默认 UA 下三 host 均 308 + X-Fallback-Proxy: 1，Location 指上游），
+    # 只有 UA 含 git 才进入 git-cdn 的缓存/回源逻辑；不跟随 3xx，避免把跳转页当响应正文。
     local tmo="$1" attempts="$2" hdr="$3" body="$4" url="$5"
     shift 5
     local attempt code
     rm -f "$hdr" "$body"
     for attempt in $(seq 1 "$attempts"); do
-        code=$(curl -sS --max-time "$tmo" -H 'Cache-Control: no-cache' \
+        code=$(curl -sS --max-time "$tmo" -A 'git/2.43.0' -H 'Cache-Control: no-cache' \
             -D "$hdr" -o "$body" -w '%{http_code}' "$@" "$url" 2>>"$RESULTS_DIR/git-smart.log")
         [ -n "$code" ] || code=000
         case "$code" in
@@ -1613,7 +1617,7 @@ gs_policy_check() {  # 0=gitSmart 生效；2=非 gitSmart（SKIP）；1=探测�
     echo "策略探测明细："
     printf '%s' "$detail"
     if [ "$saw_gitcdn_302" = 1 ]; then
-        echo "⏭️ 当前集群仍是旧 gitCdn 302 模式（未启用 fallbackProxy.gitSmart / chart < 0.1.47）：整阶段 SKIP（exit 2）"
+        echo "⏭️ 当前集群仍是旧 gitCdn 302 模式（未启用 fallbackProxy.gitSmart / chart < 0.1.48）：整阶段 SKIP（exit 2）"
         return 2
     fi
     if [ "$any_2xx" = 1 ]; then
@@ -3068,8 +3072,9 @@ elif [ "$MODE" = "fallback" ]; then
     run_timed fallback-paths    "$LAYER" fallback-paths
     run_timed fallback-tiers    "$LAYER" fallback-tiers
 elif [ "$MODE" = "git-smart" ]; then
-    # W9：squid.fallbackProxy.gitSmart（ascend-ci-deployment PR #3638，chart 0.1.47）
-    # 仅 gy-006 / hk-001 启用；github/gitcode/atomgit 的 clone/fetch（upload-pack）经
+    # W9：squid.fallbackProxy.gitSmart（ascend-ci-deployment PR #3638，chart 0.1.48）
+    # 仅 gy-006 / hk-001 启用（gitSmart github/gitcode 双开关，两集群都开）；
+    # github/gitcode/atomgit 的 clone/fetch（upload-pack）经
     # fallback peer → 同 Pod nginx → git-cdn，响应带 X-Fallback-Proxy: 1、不再 302、
     # Authorization 透传；push（receive-pack）与 LFS 直连 origin。
     # 正向在 git-smart-paths（三 host GET + 真实 git ls-remote/浅克隆 + Authorization），
