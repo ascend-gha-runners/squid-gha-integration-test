@@ -984,6 +984,7 @@ fb_fetch() {  # fb_fetch <hdr> <body> <url> <range:0|1> <no_cache:0|1> —— �
     local -a args=(-sS --max-time 120 -D "$hdr" -o "$body" -w '%{http_code}')
     [ "$userange" = 1 ] && args+=(-r 0-10)
     [ "$nocache" = 1 ] && args+=(-H 'Cache-Control: no-cache')
+    rm -f "$hdr" "$body"
     for attempt in 1 2 3; do
         code=$(curl "${args[@]}" "$url" 2>>"$RESULTS_DIR/fallback.log")
         [ -n "$code" ] || code=000
@@ -1059,6 +1060,7 @@ fb_tier() {  # fb_tier <name> <url> <range:0|1> <pass_codes> <warn_codes> <pat_o
     local hdr="$FB_DIR/tier-$name.hdr" body="$FB_DIR/tier-$name.body" code mode=direct rc fbh cs attempt suffix
     local -a args=(-sS --max-time 45 -D "$hdr" -o "$body" -w '%{http_code}')
     [ "$userange" = 1 ] && args+=(-r 0-10)
+    rm -f "$hdr" "$body"
     for attempt in 1 2; do
         code=$(curl "${args[@]}" --noproxy '*' "$url" 2>>"$RESULTS_DIR/fallback.log"); rc=$?
         [ -n "$code" ] || code=000
@@ -1194,6 +1196,7 @@ fb_policy_probe() {  # 0=fallback；探测结果写 FB_POLICY_URL / FB_POLICY_CO
         "https://download.pytorch.org/whl/cpu/?fb_policy_probe=$stamp"
     )
     for u in "${urls[@]}"; do
+        rm -f "$hdr" "$body"
         code=$(curl -sS --max-time 60 -H 'Cache-Control: no-cache' -D "$hdr" -o "$body" -w '%{http_code}' "$u" 2>>"$RESULTS_DIR/fallback.log")
         [ -n "$code" ] || code=000
         fbh=$(fb_hdr_fallback "$hdr")
