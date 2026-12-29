@@ -341,10 +341,12 @@ jobs:
 
   parity:
     name: 透明重写同构校验（tool-17 全量）
-    # 2026-12-29 适配：gh-git-info-refs 的 302→git-cdn 判定对 direct 策略也放行
-    # （hk-001 是 mirror.enabled=false + gitCdn.enabled=true 的合法组合；仅 302 且
-    # Location 命中集群 git-cdn 即通过，302 到其它位置/非 gitCdn 直连集群仍按原断言）。
-    # gy-003 tool-17 的 nju 429（4 项 conda 全 429）属上游限流，外部原因不改断言。
+    # 2026-12-29 适配：gh-git-info-refs 探测带 git/2.43.0 UA（git-cdn redirect_browsers
+    # 对非 git UA 回 308）；302→git-cdn 对 direct 策略也放行（hk-001 mirror=false +
+    # gitCdn=true；Location 须命中集群 git-cdn，302 到其它位置仍判红）；fallback
+    # sidecar 200 + X-Fallback-Proxy: 1 + git upload-pack 广告视为 gitSmart 路径合法。
+    # 非 gitCdn 直连集群仍按 200 源站直连断言；gy-003 nju 429（4 项 conda 全 429）
+    # 属上游限流，外部原因不改断言。
     if: ${{ github.event_name == 'pull_request' || inputs.only == '' || contains(format(',{0},', inputs.only), ',w1,') || contains(format(',{0},', inputs.only), ',parity,') }}
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-amd64-cpu-2", "gy-006"]' || inputs.runner) }}
     steps:

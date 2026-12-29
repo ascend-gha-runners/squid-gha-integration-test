@@ -798,9 +798,15 @@ ck_git_rewrite() {
 
     # ① 落点断言（GET 分支）：gh-proxy 响应带 Server: elb / X-Using-Nginx-Controller，
     #    origin 直连是 Server: GitHub-Babel
-    code=$(curl -sS -D"$hdr" -o /dev/null -w '%{http_code}' --max-time 90 \
+    # UA 必须像 git 客户端：git-cdn 的 redirect_browsers() 对非 git UA（如 curl 默认
+    # UA）返回 308 跳回上游；fallbackProxy.gitSmart（chart ≥ 0.1.48）把 github
+    # info/refs 经 sidecar 透传到 git-cdn 后，默认 curl UA 会误收 308（2026-12-29
+    # gy-006 dev chart 实测：308 + X-Fallback-Proxy: 1 + Location 指 gh-proxy，且
+    # 丢 query）。真实 git clone 带 git UA，探针保持一致。
+    code=$(curl -sS -D"$hdr" -o "$wd/info-refs.body" -w '%{http_code}' --max-time 90 \
+        -A 'git/2.43.0' \
         -H 'Accept: application/x-git-upload-pack-advertisement' "$url" 2>>"$RESULTS_DIR/parity.log")
-    sig=$(grep -iE '^(server|x-using-nginx-controller):' "$hdr" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
+    sig=$(grep -iE '^(server|x-using-nginx-controller|x-fallback-proxy):' "$hdr" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
     # 新策略（PR #2470，gy-006）：client-first bump 下 rewrite 到 http 会被 Squid 强制
     # TLS 打挂，改为 helper 对初始 GET 返回 302，把 clone 就近甩到集群内 git-cdn。
     # 判定：302 + Location 命中 git-cdn base = 重写生效。
@@ -822,9 +828,19 @@ ck_git_rewrite() {
         esac
     fi
     if [ "$code" != "200" ]; then
-        echo "✗ git-info-refs GET=$code 期望=200（$sig）"; P_FAIL=$((P_FAIL+1)); return 1
+        echo "✗ git-info-refs GET=$code 期望=200（$sig；policy=$REWRITE_POLICY；固定 UA=git/2.43.0，若仍 308 检查 git-cdn redirect_browsers/上游跳转）"; P_FAIL=$((P_FAIL+1)); return 1
     fi
-    if [ "$REWRITE_POLICY" = direct ]; then
+    # gitSmart（fallbackProxy.gitSmart.github.enabled，chart ≥ 0.1.48）：github
+    # info/refs 由 fallback sidecar 透传到集群内 git-cdn，响应 200 + X-Fallback-Proxy: 1
+    # （无 gh-proxy 头，也无 302；git-cdn 对 git UA 返回 git 广告）。必须验证响应体
+    # 是真正的 git upload-pack 广告，避免把错误页当通过。
+    if grep -qi '^x-fallback-proxy: *1' "$hdr" 2>/dev/null; then
+        if grep -q 'git-upload-pack' "$wd/info-refs.body" 2>/dev/null; then
+            echo "✓ git-info-refs → fallback sidecar git smart（X-Fallback-Proxy: 1；policy=$REWRITE_POLICY，$sig）"; P_PASS=$((P_PASS+1))
+        else
+            echo "✗ git-info-refs 经 fallback sidecar 200 但内容非 git upload-pack 广告（$sig；policy=$REWRITE_POLICY）"; P_FAIL=$((P_FAIL+1)); return 1
+        fi
+    elif [ "$REWRITE_POLICY" = direct ]; then
         if grep -qiE 'x-using-nginx-controller: true|^server: elb' "$hdr"; then
             echo "✗ git-info-refs 落到 gh-proxy（$sig）← direct 策略下被误重写"; P_FAIL=$((P_FAIL+1)); return 1
         fi

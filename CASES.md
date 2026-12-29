@@ -78,7 +78,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | K4 | apt by-hash 不可变索引是否被 deny 误伤 | `run-suite.sh --mode apt-byhash` | test-squid / apt-byhash | `apt_byhash=1` | by-hash 必须 HIT 且哈希==文件名；可变索引不得缓存 |
 | K5 | GitCode LFS/Release CDN 的 store_id 去 query 缓存键 | `repro-lfs-storeid.sh` | test-squid / lfs-storeid | `lfs_store_id=1`（单跑 `only=k5`） | 第二发不同签名命中=PASS；任一 phase FAIL 判红 |
 | K6 | MISS p95 假慢（broker 长轮询顶爆口径） | `repro-miss-p95.sh` | test-squid / miss-p95、container-miss-p95（K6-c） | 默认 | 全量 p95 落 hold 区间且排除 poll 后健康 |
-| W1 | 13 条透明重写规则是否同构（策略自适应 rewrite/direct/fallback；direct+gitCdn 的 302→git-cdn 合法） | `run-suite.sh --mode parity` | test-squid / parity | 默认（`stale_strict`） | 规则签名 + 负样本全绿；`gh-git-info-refs` 允许 302→git-cdn（Location 须命中集群 git-cdn），direct 非 gitCdn 仍须 200 源站直连 |
+| W1 | 13 条透明重写规则是否同构（策略自适应 rewrite/direct/fallback；direct+gitCdn 的 302→git-cdn 合法；gitSmart 经 sidecar 200 合法） | `run-suite.sh --mode parity` | test-squid / parity | 默认（`stale_strict`） | 规则签名 + 负样本全绿；`gh-git-info-refs` 探测带 `git/2.43.0` UA，允许 302→git-cdn（Location 须命中集群 git-cdn，任意策略）或 fallback sidecar 200 + `X-Fallback-Proxy: 1` + git upload-pack 广告（gitSmart）；direct 非 gitCdn 仍须 200 源站直连 |
 | W2 | gitcode.com → 缓存后端 insteadOf 是否生效并有缓存收益 | `run-suite.sh --mode gitcode --container` | test-squid / gitcode | `gitcode=1`、`gitcode_backend` | 重写生效 + 第二次 clone 命中缓存 |
 | W3 | no_proxy × CA 注入矩阵（排他/union/追加、直连域绕行） | `run-suite.sh --mode cabundle` | test-squid / cabundle、container-cabundle（W3-c） | 默认（`bundle_fix`、`np_strict`） | TLS-FAIL / NO_PROXY-MISS 判红 |
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
@@ -215,6 +215,12 @@ gy-006 的 squid 启用 `url_rewrite_program`：客户端零镜像配置，官�
     位置仍判红；真正非 gitCdn 的直连集群返回 200 时继续走下方 direct 源站直连断言。
     2026-12-29 fallback 全关后暴露：此前 fallback 开启时该 302 落入 `fallback` 分支
     （非 direct）被接受，关闭后 `REWRITE_POLICY=direct` 只认 200 才误红。
+  - **gitSmart（`fallbackProxy.gitSmart.github.enabled`，chart ≥ 0.1.48）**：github
+    info/refs 经 fallback sidecar 透传到 git-cdn；git-cdn 的 `redirect_browsers()` 对
+    非 git UA 回 308 → 上游（默认 curl UA 下 308 + `X-Fallback-Proxy: 1`，Location 指
+    gh-proxy 且丢 query）。`ck_git_rewrite` 探针带 `git/2.43.0` UA，并接受 fallback
+    sidecar 200 + `X-Fallback-Proxy: 1` + 响应体含 `git-upload-pack` 的 gitSmart 路径
+    （不能只看头，必须验 git 广告内容）。
   - 注：gy-003 的 tool-17 失败为 nju 429 上游限流（4 项 conda 全 429），外部原因，
     不改断言（待限流恢复后重跑）。
 - `fallback`（https://github.com/opensourceways/ascend-ci-deployment/pull/3499 全源回退代理）：`crates-config-guard` 正向断言 dl 已改写为

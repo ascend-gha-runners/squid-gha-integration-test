@@ -287,7 +287,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `squid 功能测试` | 元自检、基本代理/CONNECT/MITM、缓存 MISS→HIT、sha256 完整性、失败面、artifact 下载 |
 | `squid 并发测试` | 同对象阶梯并发、异对象并发、混合工具并行 |
 | `vllm 通信模拟` | ModelScope/HF 双通道模型下载 + OpenAI API 8 并发 SSE（自带 mock origin） |
-| `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only）；2026-12-29 适配：`gh-git-info-refs` 的 302→git-cdn 对 direct 策略亦合法（hk-001 `mirror=false` + `gitCdn=true`） |
+| `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only）；2026-12-29 适配：`gh-git-info-refs` 探测带 `git/2.43.0` UA，302→git-cdn 对 direct 策略亦合法（hk-001 `mirror=false` + `gitCdn=true`），fallback sidecar 200 + `X-Fallback-Proxy: 1` + git 广告视为 gitSmart 路径合法 |
 | `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：默认 3 input（+ 4-input 集群的 mirrors.huaweicloud pypi）客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向；A4 按第 4 input 自适探测）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
 | `rust manifest 校验和回归` | W11（默认，runner 层 only）：经 squid 取回 `channel-rust-stable.toml` 与动态 versioned manifest，断言 manifest 字节 sha256 == 同 run 取回的 `.toml.sha256` 第一字段（不等即**判红**；2026-12-29 fallbackProxy rustup checksum failed 事故回归守卫；fallback 关/helper/直连应绿，fallback 开且旧 rust 逻辑必红），另验 manifest 形状 + `sh.rustup.rs` + `index.crates.io/config.json`；单跑 `only=w11` / `only=rust-manifest`（见 1.8） |
 | `上游通道健康` | gh-proxy 延迟预算（p50≤5s，A/B 对照）+ read_timeout 数据留档（R17，runner 层 only；Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量） |
