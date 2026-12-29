@@ -19,11 +19,12 @@
 #                      2026-11-04 gy-006 checkout 事故；独立脚本 repro-gitcdn-unsynced-sha.sh）
 #       apt-byhash  —— apt by-hash 索引长缓存（内容寻址不可变对象，deny 内用
 #                      !by_hash 排除例外；chart 0.1.31 / PR #2746，META R24）
-#       fallback    —— squid.fallbackProxy 回退代理（W8：默认 3 input（PyTorch /
-#                      rust 含 crates / mirror.sjtu），hk-001 等 4-input 集群另有
-#                      mirrors.huaweicloud pypi；客户端路径 200/206 + X-Fallback-Proxy: 1
-#                      + 内容归一化 + 上游 tier 可达性；A4 按探测自适应；非 fallback
-#                      策略整阶段 SKIP）
+#       fallback    —— squid.fallbackProxy 回退代理（W8：fallback 输入 = PyTorch
+#                      download.pytorch.org/whl/cpu 与 mirror.sjtu 的 /pytorch-wheels/、
+#                      /pypi-packages/，hk-001 等 4-input 集群另有 mirrors.huaweicloud
+#                      pypi；rust/crates 已于 2026-12-29 移出 fallback；客户端路径
+#                      200/206 + X-Fallback-Proxy: 1 + 内容归一化 + 上游 tier 可达性；
+#                      A4 按探测自适应；非 fallback 策略整阶段 SKIP）
 #
 # 用法：
 #   bash test-squid/run-suite.sh --mode function
@@ -951,13 +952,20 @@ rewrite-parity() {
 # fallback 组（squid.fallbackProxy 回退代理，W8）
 #
 # 被验证系统：ascend-ci-deployment PR #3499（chart 0.1.46；gy-006 revision 171）。
-# 默认 3 input（国内集群，gy-006 等）进同 Pod nginx sidecar（X-Fallback-Proxy: 1）：
-#   1) download.pytorch.org/whl/cpu；2) rust（static.rust-lang.org / sh.rustup.rs /
-#      index.crates.io / static.crates.io）；3) mirror.sjtu.edu.cn 的 /pytorch-wheels/
-#      与 /pypi-packages/。
-# 第 4 input（mirrors.huaweicloud.com 的 /repository/pypi/{simple,packages}/）由
-#   squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled 单独控制（默认 false，仅 hk-001
-#   等 4-input 集群开启）；其余源仍走 urlRewrite helper（无 fallback）。
+# fallback 输入（进同 Pod nginx sidecar，X-Fallback-Proxy: 1）：
+#   1) download.pytorch.org/whl/cpu（索引、canonical wheel、/pytorch-wheels/、/pypi-packages/）；
+#   2) mirror.sjtu.edu.cn 的 /pytorch-wheels/ 与 /pypi-packages/；
+#   3) （可选）mirrors.huaweicloud.com 的 /repository/pypi/{simple,packages}/，由
+#      squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled 单独控制（默认 false，仅 hk-001
+#      等 4-input 集群开启）。
+# rust/crates 已于 2026-12-29 移出 fallback（static.rust-lang.org / sh.rustup.rs /
+#   index.crates.io / static.crates.io 不再由 sidecar 接管）：国内镜像集群回 urlRewrite
+#   helper 旧行为（rustup → 华为云 /rustup/、crates → rsproxy.cn），hk-001 直连官方源；
+#   原因：rustup manifest .toml 与 .toml.sha256 必须同源且逐字节一致，fallback 归一化
+#   改写 URL 会触发校验和不一致事故。故 A 段删除原 A3 rust/crates 客户端断言（保留 A3
+#   编号空缺，便于对照历史日志/文档）；当前旧 chart（rust 仍走 fallback）与新 chart
+#   （rust 回 helper/直连）下本用例均通过：不校验该路径的 fallback header。
+# 其余源仍走 urlRewrite helper（无 fallback）。
 # 判定分两层：
 #   A. 客户端路径（经 squid → fallback sidecar）：200/206 + X-Fallback-Proxy: 1 +
 #      内容/链接归一化；负向（helper 边界/非路径）无 fallback 头。A4 用 cache-buster
@@ -965,6 +973,7 @@ rewrite-parity() {
 #      （200 + 内容 OK + 无 fallback 头，不做 packages 解析）。
 #   B. 上游 tier 可达性：绕 squid 直连（--noproxy '*'）验证 fallback 链每级 URL
 #      真实可用；连接不可达/已知现状 403/404 记 WARN，异常业务码/内容判红。
+#      rust/crates 已不在 fallback 输入，B2/B3 的 rust/crates tier 保留为上游直连可达性参考。
 #      注：runner 侧无故障注入机制（不改集群配置），tier 强杀由 chart 单测 +
 #      本地强制失败注入覆盖；集成层覆盖全部客户端路径 + 全部 tier 可达性。
 # 策略自适应：非 fallback 集群（rewrite/direct）整阶段 exit 2 SKIP，避免误红；
@@ -1182,9 +1191,10 @@ fb_parse_pypi_packages_link() {  # 从 PyTorch 依赖页解析 root-relative /py
     printf '%s' "$link" | sed 's/#.*//'
 }
 
-fb_parse_rust_dist_path() {  # 从 rust manifest 取第一个 dist tarball 路径
+fb_parse_rust_dist_path() {  # 从 rust manifest 取第一个 dist tarball 路径（兼容官方/华为云/USTC 镜像 URL）
     local body=$1
-    grep -oE '^url = "https://static[.]rust-lang[.]org/[^"]+"' "$body" 2>/dev/null | head -1 | sed 's|^url = "https://static[.]rust-lang[.]org||; s|"$||'
+    grep -oE '^url = "https?://[^"]*/dist/[^"]+"' "$body" 2>/dev/null | head -1 \
+        | sed -E 's|^url = "https?://[^"]*(/dist/[^"]+)"$|\1|'
 }
 
 fb_magic_for() {
@@ -1198,10 +1208,11 @@ fb_magic_for() {
 fb_policy_probe() {  # 0=fallback；探测结果写 FB_POLICY_URL / FB_POLICY_CODE / FB_POLICY_FBH
     local stamp u code fbh hdr="$FB_DIR/policy.hdr" body="$FB_DIR/policy.body"
     stamp=$(date +%s)
+    # 只用稳定的 fallback input 探测（PyTorch / mirror.sjtu）；rust/crates 已移出
+    # fallback（2026-12-29），不能再用 index.crates.io 判策略（新 chart 下回 helper/直连）。
     local -a urls=(
-        "https://index.crates.io/config.json"
-        "https://index.crates.io/config.json?fb_policy_probe=$stamp"
         "https://download.pytorch.org/whl/cpu/?fb_policy_probe=$stamp"
+        "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/?fb_policy_probe=$stamp"
     )
     for u in "${urls[@]}"; do
         rm -f "$hdr" "$body"
@@ -1230,7 +1241,7 @@ fallback-paths() {
     F_PASS=0; F_FAIL=0; F_WARN=0
     FB_DIR="$RESULTS_DIR/fallback"; mkdir -p "$FB_DIR"
     : > "$RESULTS_DIR/fallback.log"
-    FB_TORCH_WHEEL=""; FB_SJTU_WHEEL=""; FB_SERDE_VER=""; FB_HW_PKG_PATH=""; FB_RUST_DIST_PATH=""
+    FB_TORCH_WHEEL=""; FB_SJTU_WHEEL=""; FB_HW_PKG_PATH=""
     FB_DPO_PKG_LINK=""; FB_SJTU_PKG_LINK=""
     fb_require_fallback || return $?
     local forbid_pytorch="download-r2[.]pytorch[.]org|ftp[.]sjtu[.]edu[.]cn|mirror[.]sjtu[.]edu[.]cn/pytorch-wheels"
@@ -1284,47 +1295,10 @@ fallback-paths() {
     fi
     fb_get neg-mirror-sjtu-root "https://mirror.sjtu.edu.cn/" 200 '' '' 0 || true
 
-    echo "--- A3. rust 输入：manifest/对象、rustup-init、sh.rustup.rs、crates ---"
-    if fb_get rust-manifest "https://static.rust-lang.org/dist/channel-rust-stable.toml" 200 'manifest-version' 'repo[.]huaweicloud[.]com/rustup|mirrors[.]ustc[.]edu[.]cn/rust-static|mirrors[.]huaweicloud[.]com/rustup'; then
-        local url_count=0 bad_urls=""
-        url_count=$(grep -cE '^(url|xz_url) = "' "$FB_DIR/rust-manifest.body" 2>/dev/null || true)
-        [ -n "$url_count" ] || url_count=0
-        bad_urls=$(grep -E '^(url|xz_url) = "' "$FB_DIR/rust-manifest.body" 2>/dev/null | grep -vE '^[a-z_]+ = "https://static[.]rust-lang[.]org/' || true)
-        if [ "$url_count" -gt 0 ] && [ -z "$bad_urls" ]; then
-            echo "✓ rust-manifest-normalize URL条目=$url_count 全部 https://static.rust-lang.org/（无 huaweicloud/ustc）"
-            F_PASS=$((F_PASS+1))
-        else
-            echo "✗ rust-manifest-normalize URL条目=$url_count 非规范条目: $bad_urls"; F_FAIL=$((F_FAIL+1))
-        fi
-        FB_RUST_DIST_PATH=$(fb_parse_rust_dist_path "$FB_DIR/rust-manifest.body")
-        if [ -n "$FB_RUST_DIST_PATH" ]; then
-            echo "  → 从 manifest 解析 dist 对象: $FB_RUST_DIST_PATH"
-            fb_range rust-dist-object "https://static.rust-lang.org$FB_RUST_DIST_PATH" 206 1f8b08 || true
-        else
-            echo "✗ rust-manifest 未解析出 dist tarball URL"; F_FAIL=$((F_FAIL+1))
-        fi
-    fi
-    fb_range rust-rustup-init "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init" 206 7f454c46 || true
-    fb_get rustup-init-sh "https://sh.rustup.rs" 200 'rustup-init' '' || true
-    if fb_get crates-config "https://index.crates.io/config.json" 200 '' ''; then
-        local dl
-        dl=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("dl",""))' "$FB_DIR/crates-config.body" 2>/dev/null)
-        if [ "$dl" = "https://static.crates.io/crates" ]; then
-            echo "✓ crates-config-dl dl=$dl"; F_PASS=$((F_PASS+1))
-        else
-            echo "✗ crates-config-dl dl=$dl 期望=https://static.crates.io/crates"; F_FAIL=$((F_FAIL+1))
-        fi
-    fi
-    if fb_get crates-index-serde "https://index.crates.io/se/rd/serde" 200 '"vers"' ''; then
-        FB_SERDE_VER=$(fb_parse_serde_version "$FB_DIR/crates-index-serde.body")
-        if [ -n "$FB_SERDE_VER" ]; then
-            echo "  → 从 sparse index 解析 serde 最新非 yank 版本: $FB_SERDE_VER"
-            fb_range crates-download "https://static.crates.io/crates/serde/$FB_SERDE_VER/download" 206 1f8b08 || true
-            fb_range crates-canonical "https://static.crates.io/crates/serde/serde-$FB_SERDE_VER.crate" 206 1f8b08 || true
-        else
-            echo "✗ crates-index-serde 未解析出版本"; F_FAIL=$((F_FAIL+1))
-        fi
-    fi
+    # A3（已移除）：rust/crates 输入不再由 fallback 接管
+    # （static.rust-lang.org / sh.rustup.rs / index.crates.io / static.crates.io；
+    #  2026-12-29 移出：rustup manifest .toml 与 .toml.sha256 校验和不一致事故；
+    #  国内集群回 helper 旧行为、hk 直连）。保留 A3 编号空缺，A4/A5 编号不变。
 
     echo "--- A4. mirrors.huaweicloud.com 输入：/repository/pypi/simple/requests/ 与真实包 ---"
     # 第 4 input 自适探测：默认关闭（3-input 国内集群：gy-006 等），仅 hk-001 等启用
@@ -1381,15 +1355,13 @@ fallback-tiers() {
     : >> "$RESULTS_DIR/fallback.log"
     fb_require_fallback || return $?
     local pkg_magic="" tier_torch_whl="" s3_wheel="" s3_pkg="" s3_magic="" mirror_pkg_link=""
+    local FB_SERDE_VER="" FB_RUST_DIST_PATH=""
 
-    # A 阶段已经解析过动态值；若缺失则按 tier 直连兜底再取一次（只用于解析路径/版本）
-    if [ -z "$FB_SERDE_VER" ] && [ -s "$FB_DIR/crates-index-serde.body" ]; then
-        FB_SERDE_VER=$(fb_parse_serde_version "$FB_DIR/crates-index-serde.body")
-    fi
-    if [ -z "$FB_SERDE_VER" ]; then
-        curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-ustc-serde.body" "https://mirrors.ustc.edu.cn/crates.io-index/se/rd/serde" 2>>"$RESULTS_DIR/fallback.log" || true
-        FB_SERDE_VER=$(fb_parse_serde_version "$FB_DIR/derive-ustc-serde.body")
-    fi
+    # A 阶段解析的动态值（PyTorch wheel / pypi 包 / /pypi-packages 链接）直接复用；
+    # rust/crates 已不在 fallback 输入（2026-12-29 移出），其 tier 仅作上游直连可达性
+    # 参考，serde 版本与 rust dist 路径在 B 段自行直连获取（不依赖 A 段 fallback 产物）。
+    curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-ustc-serde.body" "https://mirrors.ustc.edu.cn/crates.io-index/se/rd/serde" 2>>"$RESULTS_DIR/fallback.log" || true
+    FB_SERDE_VER=$(fb_parse_serde_version "$FB_DIR/derive-ustc-serde.body")
     if [ -z "$FB_HW_PKG_PATH" ] && [ -s "$FB_DIR/hw-simple-requests.body" ]; then
         FB_HW_PKG_PATH=$(fb_parse_hw_pkg_path "$FB_DIR/hw-simple-requests.body")
     fi
@@ -1397,17 +1369,18 @@ fallback-tiers() {
         curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-repo-simple.body" "https://repo.huaweicloud.com/repository/pypi/simple/requests/" 2>>"$RESULTS_DIR/fallback.log" || true
         FB_HW_PKG_PATH=$(fb_parse_hw_pkg_path "$FB_DIR/derive-repo-simple.body")
     fi
-    if [ -z "$FB_RUST_DIST_PATH" ] && [ -s "$FB_DIR/rust-manifest.body" ]; then
-        FB_RUST_DIST_PATH=$(fb_parse_rust_dist_path "$FB_DIR/rust-manifest.body")
-    fi
+    # 华为云 manifest 的 url 指向 repo.huaweicloud.com/rustup（fb_parse_rust_dist_path 会
+    # 归一化到 /dist/...）；解析不到时再用官方 manifest 兜底。
+    curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-hw-rust-manifest.body" "https://mirrors.huaweicloud.com/rustup/dist/channel-rust-stable.toml" 2>>"$RESULTS_DIR/fallback.log" || true
+    FB_RUST_DIST_PATH=$(fb_parse_rust_dist_path "$FB_DIR/derive-hw-rust-manifest.body")
     if [ -z "$FB_RUST_DIST_PATH" ]; then
-        curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-hw-rust-manifest.body" "https://mirrors.huaweicloud.com/rustup/dist/channel-rust-stable.toml" 2>>"$RESULTS_DIR/fallback.log" || true
-        FB_RUST_DIST_PATH=$(fb_parse_rust_dist_path "$FB_DIR/derive-hw-rust-manifest.body")
+        curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-official-rust-manifest.body" "https://static.rust-lang.org/dist/channel-rust-stable.toml" 2>>"$RESULTS_DIR/fallback.log" || true
+        FB_RUST_DIST_PATH=$(fb_parse_rust_dist_path "$FB_DIR/derive-official-rust-manifest.body")
     fi
     if [ -n "$FB_HW_PKG_PATH" ]; then
         pkg_magic=$(fb_magic_for "$FB_HW_PKG_PATH")
-        echo "  → tier 动态值：serde=${FB_SERDE_VER:-<未解析>} pkg=$FB_HW_PKG_PATH dist=${FB_RUST_DIST_PATH:-<未解析>}"
     fi
+    echo "  → tier 动态值：serde=${FB_SERDE_VER:-<未解析>} pkg=${FB_HW_PKG_PATH:-<未解析>} dist=${FB_RUST_DIST_PATH:-<未解析>}"
 
     echo "--- B1. PyTorch tier：mirror.sjtu → ftp.sjtu → s3.jcloud / DPO / files.pythonhosted ---"
     fb_tier pytorch-mirror-index "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/" 0 "302" "" "" '^https://ftp[.]sjtu[.]edu[.]cn/pytorch-wheels/cpu/' 0 "mirror index→ftp"
@@ -1437,7 +1410,9 @@ fallback-tiers() {
         echo "⚠️ tier files.pythonhosted 跳过（未解析出真实包路径）"; F_WARN=$((F_WARN+1))
     fi
 
-    echo "--- B2. rust tier：华为云 → USTC → 官方（含 rustup-init 三 tier）---"
+    # rust/crates 已不在 fallback 输入（2026-12-29 移出），B2/B3 仅作上游直连可达性参考，
+    # 不要求 X-Fallback-Proxy，也不参与 fallback 回退链断言。
+    echo "--- B2. rust tier（仅直连可达性参考）：华为云 → USTC → 官方（含 rustup-init 三 tier）---"
     fb_tier rust-hw-manifest "https://mirrors.huaweicloud.com/rustup/dist/channel-rust-stable.toml" 0 "200" "" 'manifest-version' "" 1 "华为云 manifest"
     fb_tier rust-ustc-manifest "https://mirrors.ustc.edu.cn/rust-static/dist/channel-rust-stable.toml" 0 "200" "" 'manifest-version' "" 1 "USTC manifest"
     fb_tier rust-official-manifest "https://static.rust-lang.org/dist/channel-rust-stable.toml" 0 "200" "" 'manifest-version' "" 0 "官方 manifest"
@@ -1456,7 +1431,7 @@ fallback-tiers() {
     fb_tier rust-ustc-init-sh "https://mirrors.ustc.edu.cn/rust-static/rustup/rustup-init.sh" 0 "200" "" 'rustup-init' "" 1 "USTC rustup-init.sh"
     fb_tier rust-official-init-sh "https://sh.rustup.rs" 0 "200" "" 'rustup-init' "" 0 "官方 sh.rustup.rs"
 
-    echo "--- B3. crates tier：index（rsproxy/USTC/官方）与 download/canonical（USTC→阿里云→NJU→官方）---"
+    echo "--- B3. crates tier（仅直连可达性参考）：index（rsproxy/USTC/官方）与 download/canonical（USTC→阿里云→NJU→官方）---"
     fb_tier crates-rsproxy-config "https://rsproxy.cn/index/config.json" 0 "200" "" '"dl"' "" 1 "rsproxy config"
     fb_tier crates-ustc-config "https://mirrors.ustc.edu.cn/crates.io-index/config.json" 0 "200" "" '"dl"' "" 1 "USTC config"
     fb_tier crates-official-config "https://index.crates.io/config.json" 0 "200" "" '"dl"' "" 0 "官方 config"
@@ -2640,15 +2615,16 @@ elif [ "$MODE" = "parity" ]; then
     run_timed rewrite-parity "$LAYER" rewrite-parity
 elif [ "$MODE" = "fallback" ]; then
     # W8：squid.fallbackProxy（ascend-ci-deployment PR #3499，chart 0.1.46）
-    # 默认 3 input 进同 Pod nginx sidecar（X-Fallback-Proxy: 1）：
-    #   1) download.pytorch.org/whl/cpu；2) rust（static.rust-lang.org /
-    #   sh.rustup.rs / index.crates.io / static.crates.io）；3) mirror.sjtu.edu.cn
-    #   的 /pytorch-wheels/ 与 /pypi-packages/；4) mirrors.huaweicloud.com 的
-    #   /repository/pypi/{simple,packages}/ 仅 4-input 集群（hk-001 等，
-    #   fallbackProxy.mirrorsHuaweicloudPypi.enabled=true）启用。
-    # A 客户端路径（200/206 + fallback 头 + 内容归一化；A4 按第 4 input 自适）在
-    # fallback-paths；B 每条上游 tier 可达性在 fallback-tiers。非 fallback 策略两 phase
-    # 均 exit 2 → run_timed 记 SKIP（不判红），避免 rewrite/direct 集群误红。
+    # fallback 输入进同 Pod nginx sidecar（X-Fallback-Proxy: 1）：
+    #   1) download.pytorch.org/whl/cpu；2) mirror.sjtu.edu.cn 的 /pytorch-wheels/
+    #      与 /pypi-packages/；3) mirrors.huaweicloud.com 的 /repository/pypi/{simple,packages}/
+    #      仅 4-input 集群（hk-001 等，fallbackProxy.mirrorsHuaweicloudPypi.enabled=true）
+    #      启用（沿用旧 3-input / 4-input 口径，见 A4）。
+    # rust/crates 已于 2026-12-29 移出 fallback（国内回 helper、hk 直连），A 阶段删除
+    # 原 A3 断言、保留编号空缺；A4 按第 4 input 自适（3-input 负向 / 4-input 正向）不变。
+    # A 客户端路径（200/206 + fallback 头 + 内容归一化）在 fallback-paths；B 每条上游
+    # tier 可达性（rust/crates 仅作直连可达性参考）在 fallback-tiers。非 fallback 策略两
+    # phase 均 exit 2 → run_timed 记 SKIP（不判红），避免 rewrite/direct 集群误红。
     run_timed env-snapshot      "$LAYER" env-snapshot
     run_timed meta-trace        "$LAYER" meta-trace
     run_timed fallback-paths    "$LAYER" fallback-paths
