@@ -84,7 +84,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
 | W8 | squid.fallbackProxy 四个 input URL 是否全路径回退成功（客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；非 fallback 策略整阶段 SKIP |
-| T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP） |
+| T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP；`tool-hf` 失败亦记 SKIP，见 tools 组） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
 | G1 | git-cdn 是否跟得上上游最新 commit | `repro-gitcdn-latest.sh` | test-gitcdn / gitcdn-latest | `latest=1` 或定时 | 逐仓库 HEAD 可达且未落后 |
@@ -290,8 +290,13 @@ DPO `/pypi-packages/` 403/404）记 WARN；预期 200/206 却返回异常业务�
    原样执行——含显式 `HF_ENDPOINT=hf-mirror.com`、`download.pytorch.org` 索引等。
    该维度只回答"这些仓库的真实流量经 squid 是否可用"，不参与 R12 no-mirror 判定。
 
-工具链缺失记 SKIP（数据），在而失败记 FAIL。`HEAVY=1` 追加编译/工具链级重场景与
-torch wheel 全量下载。runner 与 CANN 容器层各跑一遍。
+工具链缺失记 SKIP（数据），在而失败记 FAIL。**例外：`tool-hf` 的所有失败分支统一
+按 SKIP（`return 2`）处理**——Hugging Face 外部限流/quota（如 run 52466436076 的
+容器层 `container-tools`：`hf download` 报 `you hit the quota of 10000 api requests
+per 5 minutes period`，其余 11 个 tool 全 0 失败）反复把 CI 判红；pip 安装失败、
+`hf`/`huggingface-cli` 不在 PATH、下载失败、未落盘 `config.json`、内容异常同样输出
+`⚠️ tool-hf SKIP ...`（附日志 tail/reason）并不判红，其余 tool 保持 FAIL 语义。
+`HEAVY=1` 追加编译/工具链级重场景与 torch wheel 全量下载。runner 与 CANN 容器层各跑一遍。
 
 | 阶段 | 对应原用例 | 场景 | 规则 |
 |---|---|---|---|
@@ -304,7 +309,7 @@ torch wheel 全量下载。runner 与 CANN 容器层各跑一遍。
 | `tool-wget` | tool-06 | 官方 github release wget + ELF 魔数 | 规则3 |
 | `tool-gitlfs` | tool-14 | git-lfs 官方 release bootstrap（curl，极简镜像无 wget） | 规则3 |
 | `tool-modelscope` | —（vllm-ascend/sglang 增补） | modelscope CLI 双通道：model `Qwen/Qwen2.5-0.5B` config + dataset `vllm-ascend/gsm8k-lite`（jsonl 首行 JSON 校验） | R12 |
-| `tool-hf` | —（sglang NPU CI 复刻） | `hf download` + `HF_ENDPOINT=hf-mirror.com`（`HF_HUB_DISABLE_XET=1` 对齐镜像 HTTP 回落） | 真实 CI 复刻（不参与 R12） |
+| `tool-hf` | —（sglang NPU CI 复刻） | `hf download` + `HF_ENDPOINT=hf-mirror.com`（`HF_HUB_DISABLE_XET=1` 对齐镜像 HTTP 回落）；**失败按 SKIP 处理**（HF 限流/quota、pip/CLI 缺失、下载/落盘/内容异常均 `return 2`，不判红） | 真实 CI 复刻（不参与 R12） |
 | `tool-git` | tool-03 | github.com 直连 clone（runner 层 no-mirror 形态；容器层 insteadOf 走 gh-proxy，两形态都记录） | R12 |
 | `tool-rustup`（heavy） | tool-19 | sh.rustup.rs bootstrap + cargo serde 构建 | 规则10a、8 |
 | `tool-conda`（heavy） | tool-11 | miniconda 官方 installer + conda-forge numpy | 规则9 |

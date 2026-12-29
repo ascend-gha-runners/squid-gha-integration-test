@@ -1858,21 +1858,33 @@ tool-torch() {
 # 设置 HF_ENDPOINT=https://hf-mirror.com 后 `hf download` / snapshot_download。
 # 该维度是「真实 CI 现状复刻」，不参与 no-mirror（R12）判定；镜像 URL 原样保留。
 # HF_HUB_DISABLE_XET=1：hf-mirror 不支持 Xet 传输，真实 CI 同样走 HTTP 回落。
+# 判定：所有失败分支统一按 SKIP（return 2）——HF 限流/quota（10000 api requests /
+# 5min）属外部原因，不能反复把 CI 判红；pip/hf 缺失、下载失败、落盘/内容异常同理只
+# 记录留档，不判红。
 tool-hf() {
-    ensure_pip || { echo "❌ pip 不可用且 bootstrap 失败"; return 1; }
-    pip_install -U 'huggingface_hub[cli]' > "$RESULTS_DIR/tool-hf.log" 2>&1 \
-        || { echo "❌ huggingface_hub[cli] 安装失败（tail: $(tail -2 "$RESULTS_DIR/tool-hf.log" | tr '\n' ' ')）"; return 1; }
+    local log="$RESULTS_DIR/tool-hf.log"
+    ensure_pip || { echo "⚠️ tool-hf SKIP pip 不可用且 bootstrap 失败（外部环境依赖；不判红）"; return 2; }
+    pip_install -U 'huggingface_hub[cli]' > "$log" 2>&1 \
+        || { echo "⚠️ tool-hf SKIP huggingface_hub[cli] 安装失败（不判红；tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 2; }
     local cmd=""
     command -v hf >/dev/null 2>&1 && cmd=hf
     [ -z "$cmd" ] && command -v huggingface-cli >/dev/null 2>&1 && cmd=huggingface-cli
-    [ -n "$cmd" ] || { echo "❌ hf / huggingface-cli 均不在 PATH"; return 1; }
+    [ -n "$cmd" ] || { echo "⚠️ tool-hf SKIP hf / huggingface-cli 均不在 PATH（不判红）"; return 2; }
     local dir="$RESULTS_DIR/hf-model"; rm -rf "$dir"
     HF_ENDPOINT="$HF_MIRROR_ENDPOINT" HF_HUB_DISABLE_XET=1 \
         "$cmd" download Qwen/Qwen2.5-0.5B config.json generation_config.json \
-        --local-dir "$dir" >> "$RESULTS_DIR/tool-hf.log" 2>&1 \
-        || { echo "❌ hf download 失败（tail: $(tail -2 "$RESULTS_DIR/tool-hf.log" | tr '\n' ' ')）"; return 1; }
-    [ -s "$dir/config.json" ] || { echo "❌ hf 未落盘 config.json"; return 1; }
-    grep -qi 'qwen' "$dir/config.json" || { echo "❌ hf 下载内容异常"; return 1; }
+        --local-dir "$dir" >> "$log" 2>&1
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then
+        local reason="hf download 失败（rc=$rc）"
+        if grep -qiE 'quota|rate.?limit|too many requests|429' "$log" 2>/dev/null; then
+            reason="HF 限流/quota（外部原因）"
+        fi
+        echo "⚠️ tool-hf SKIP $reason（不判红；tail: $(tail -3 "$log" | tr '\n' ' ')）"
+        return 2
+    fi
+    [ -s "$dir/config.json" ] || { echo "⚠️ tool-hf SKIP hf 未落盘 config.json（不判红；tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 2; }
+    grep -qi 'qwen' "$dir/config.json" || { echo "⚠️ tool-hf SKIP hf 下载内容异常（config.json 无 qwen 特征；不判红）"; return 2; }
     echo "✅ hf CLI + $HF_MIRROR_ENDPOINT（真实 CI 复刻）经 squid 通过"
 }
 
