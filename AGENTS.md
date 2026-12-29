@@ -26,7 +26,7 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `runner` | `["linux-amd64-cpu-2", "gy-006"]` | runner 标签，**JSON 数组字符串**。数组内多标签是 AND 关系（必须全命中）。⚠️ 不要写成逗号字符串——表达式里的逗号串不会拆成多标签，job 会永久 queued |
-| `only` | 空 | 只跑指定用例：逗号分隔的编号（`k5`、`w8`）或 job id（`lfs-storeid`、`fallback`），如 `only=k5,p7`；空 = 全跑，PR 事件恒全跑。台账与编号见 `CASES.md`。容器层 job 的 needs 链不变，只选容器层编号时要把依赖编号一起写上（`only=p1,p1-c`） |
+| `only` | 空 | 只跑指定用例：逗号分隔的编号（`k5`、`w8`、`w11`）或 job id（`lfs-storeid`、`fallback`、`rust-manifest`），如 `only=k5,p7`；空 = 全跑，PR 事件恒全跑。台账与编号见 `CASES.md`。容器层 job 的 needs 链不变，只选容器层编号时要把依赖编号一起写上（`only=p1,p1-c`） |
 | `ladder` | `1 4 8 16` | 同对象并发的阶梯并发度 |
 | `heavy` | `0` | `1` = 启用 ~146MB 大载荷场景（耗时长，日常不用开） |
 | `np_strict` | `0` | `1` = 新增直连域（云元数据端点 + LLM 统计/API 域）必须全部命中 NO_PROXY，用于 gy-006 cpu-2 配置落地验证；默认宽松（未纳入本批的 runner set 记 SKIP） |
@@ -184,6 +184,39 @@ gh workflow run test-squid.yaml --ref main -f only=w8 \
 `test-squid-fallback` 的 `fallback-paths.phase.log` / `fallback-tiers.phase.log`。
 runner 侧无故障注入机制（不改集群配置），tier 强杀由 chart 单测 + 本地强制失败注入覆盖。
 
+### 8. rust manifest 与 `.toml.sha256` 一致性回归（test-squid 的 rust-manifest = W11）
+
+背景（2026-12-29，https://github.com/opensourceways/ascend-ci-deployment/issues/3655 ）：
+https://github.com/opensourceways/ascend-ci-deployment/pull/3499 启用 `squid.fallbackProxy`
+后，domestic rust manifest（`channel-rust-*.toml`）被 sidecar 的 `sub_filter` 归一化成
+official 字节（sha256 `821f…`），而 `.toml.sha256` 落 `location /` 走华为云返回华为云哈希
+（`900c…`）→ rustup `checksum failed expected 900c calculated 821f`。止血
+https://github.com/opensourceways/ascend-ci-deployment/pull/3656 已把全集群
+`fallbackProxy.enabled` 置 `false`；定向移除 rust/crates fallback 的
+https://github.com/opensourceways/ascend-ci-deployment/pull/3654 仍 open。
+
+用例 W11 的核心断言：**经 squid 取回的 rust manifest 字节 sha256 必须等于同一 run 取回的
+`.toml.sha256` 第一字段**。与 fallback 开关/helper/直连无关——当前 fallback 关（国内
+helper 华为云同源自洽 / hk 直连 official 自洽）应 PASS；任何配置下只要 manifest 与
+`.sha256` 来自不同 tier/被单边改写，即 FAIL。用例不断言 manifest 内 URL host（helper
+改道的华为云 URL 是合法旧行为），也不要求 `X-Fallback-Proxy` 头。
+
+```bash
+# 只跑 W11（只有 rust-manifest + summary 两个 job）
+gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
+  --ref main -f only=w11
+
+# job id 别名等价
+gh workflow run test-squid.yaml --ref main -f only=rust-manifest
+```
+
+阶段：`rust-manifest-stable`（stable manifest）、`rust-manifest-versioned`（从 stable 的
+`[pkg.rust] version` 动态解析 `X.Y` / `X.Y.Z` 候选）、`rust-surface`（`sh.rustup.rs` 与
+`index.crates.io/config.json`）。判定见 `CASES.md` 的 W11 一行与 `rust-manifest 组` 小节；
+详细日志在 artifact `test-squid-rust-manifest` 的 `rust-manifest-*.phase.log` 与
+`rust-manifest.tsv`（calculated / expected / 响应头）。该 job 默认随全量运行（`only` 空）
+且 PR 事件恒跑。
+
 ## 二、前置条件（缺一不可）
 
 1. **runner 注入 squid**：目标 runner set 的 pod 模板必须已注入
@@ -254,8 +287,9 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `squid 功能测试` | 元自检、基本代理/CONNECT/MITM、缓存 MISS→HIT、sha256 完整性、失败面、artifact 下载 |
 | `squid 并发测试` | 同对象阶梯并发、异对象并发、混合工具并行 |
 | `vllm 通信模拟` | ModelScope/HF 双通道模型下载 + OpenAI API 8 并发 SSE（自带 mock origin） |
-| `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only） |
+| `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only）；2026-12-29 适配：`gh-git-info-refs` 探测带 `git/2.43.0` UA，302→git-cdn 对 direct 策略亦合法（hk-001 `mirror=false` + `gitCdn=true`），fallback sidecar 200 + `X-Fallback-Proxy: 1` + git 广告视为 gitSmart 路径合法 |
 | `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：默认 3 input（+ 4-input 集群的 mirrors.huaweicloud pypi）客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向；A4 按第 4 input 自适探测）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
+| `rust manifest 校验和回归` | W11（默认，runner 层 only）：经 squid 取回 `channel-rust-stable.toml` 与动态 versioned manifest，断言 manifest 字节 sha256 == 同 run 取回的 `.toml.sha256` 第一字段（不等即**判红**；2026-12-29 fallbackProxy rustup checksum failed 事故回归守卫；fallback 关/helper/直连应绿，fallback 开且旧 rust 逻辑必红），另验 manifest 形状 + `sh.rustup.rs` + `index.crates.io/config.json`；单跑 `only=w11` / `only=rust-manifest`（见 1.8） |
 | `上游通道健康` | gh-proxy 延迟预算（p50≤5s，A/B 对照）+ read_timeout 数据留档（R17，runner 层 only；Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量） |
 | `镜像构建网络模拟` | vllm-ascend Dockerfile.310p 外网面复刻（R18）：catlass 子模块（gitcode.com pinned commit）+ cmake 第三方压缩包（cann-src-third-party ×5 两遍拉取 sha256 比对）+ clone vllm 大 pack（squid 302 → git-cdn，**无 302 即判红**）+ OBS 静态资产（CANN `.run` Range/HEAD 带 Referer、CI 覆盖率 JSON/tar.gz 魔数、gitleaks ELF 执行、负样本 404） |
 | `no_proxy × CA 注入矩阵` | CA 形态取证（纯 squid CA vs bundle）+ no_proxy 生效性 + 排他/union/追加三语义工具的直连/MITM 双路径矩阵 + 新增直连域（云元数据端点、LLM 统计/API 域，PR #2194）是否真的绕开 squid（R19，独立脚本 no-proxy-ca-test.sh；TLS-FAIL 红、NO_PROXY-MISS 红、OTHER-ERR/SKIP 不判红） |
@@ -286,6 +320,7 @@ gh run view --job <job_id> --repo ascend-gha-runners/squid-gha-integration-test 
 - **Artifacts**（`test-squid-*`）：
   - `timings.tsv` —— 各阶段 PASS/FAIL 与耗时
   - `probes.tsv` —— 各探测点的原始证据（状态码、Cache-Status、耗时）
+  - `rust-manifest.tsv` —— W11 manifest/.sha256 比对证据（check / URL / code / calculated / expected / headers）
   - `origin-*.log` —— mock origin 日志（仅 vllm 组）
 - **判定口径**：TSV 里任一 FAIL → 套件非零退出 → job 红；`⚠️` 仅记录数据不影响结论；`tool-hf` 已知外部 HF 限流：失败记 SKIP（exit 2）不判红
 
