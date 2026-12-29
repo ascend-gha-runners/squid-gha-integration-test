@@ -10,6 +10,9 @@
 #   concurrency —— 同对象阶梯并发、异对象并发、混合工具并行
 #   parity      —— 透明重写同构校验（no-mirror-test tool-17 全量移植：13 规则
 #                  内容签名 + 负样本 + 回归守卫）
+#   fallback    —— fallbackProxy 回退代理（W8：四个 input URL 的客户端路径
+#                  200/206 + X-Fallback-Proxy: 1 + 内容归一化 + 上游 tier 可达性；
+#                  非 fallback 策略整阶段 SKIP）
 #   upstream    —— 上游通道健康（META R17：gh-proxy 延迟预算（A/B 对照）、
 #                  read_timeout 数据留档；Actions 构件通道已入 NO_PROXY 直连，
 #                  不测不过 squid 的流量）
@@ -39,6 +42,8 @@
 # workflow_dispatch 可用 `only` 白名单只跑其中几条（空=全跑，PR 事件全跑）：
 #   only=k5                → 只跑 GitCode LFS store_id（编号）
 #   only=lfs-storeid       → 同上（job id）
+#   only=w8                → 只跑 fallbackProxy 回退代理（编号）
+#   only=fallback          → 同上（job id）
 #   only=k5,p7             → 两条一起
 # 编号规则：面+序号（P 代理基础 / K 缓存语义 / W 重写路由 / T 真实工具链 /
 # G git 服务 / B 构建网络 / O 运维探针），层级后缀 -r runner / -c CANN / -e openEuler。
@@ -55,7 +60,7 @@ on:
         required: false
         default: '["linux-amd64-cpu-2", "gy-006"]'
       only:
-        description: '只跑指定用例（逗号分隔的编号或 job id，如 k5 或 lfs-storeid；空=全跑）'
+        description: '只跑指定用例（逗号分隔的编号或 job id，如 k5、lfs-storeid、w8 或 fallback；空=全跑）'
         required: false
         default: ''
       ladder:
@@ -342,6 +347,31 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: test-squid-parity
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
+
+  fallback:
+    name: fallbackProxy 回退代理（W8）
+    # ascend-ci-deployment PR #3499 / chart 0.1.46 回归守卫：squid.fallbackProxy 只接管
+    # 四个 input URL（download.pytorch.org/whl/cpu、rust 含 crates、mirror.sjtu
+    # /pytorch-wheels 与 /pypi-packages、mirrors.huaweicloud /repository/pypi/{simple,packages}）。
+    # A 客户端路径：200/206 + X-Fallback-Proxy: 1 + 内容/链接归一化；B 上游 tier 直连
+    # 可达性（已知 403/404/连接不可达记 WARN）。非 fallback 策略脚本 phase 返回 2 →
+    # run_timed 记 SKIP、job 绿，避免 rewrite/direct 集群误红。
+    if: ${{ github.event_name == 'pull_request' || inputs.only == '' || contains(format(',{0},', inputs.only), ',w8,') || contains(format(',{0},', inputs.only), ',fallback,') }}
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-amd64-cpu-2", "gy-006"]' || inputs.runner) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 fallbackProxy 验证
+        run: bash test-squid/run-suite.sh --mode fallback
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-fallback
           path: /tmp/test-squid-results/
           if-no-files-found: warn
 
@@ -790,7 +820,7 @@ jobs:
   summary:
     name: 汇总
     timeout-minutes: 10
-    needs: [function, concurrency, vllm, parity, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
+    needs: [function, concurrency, vllm, parity, fallback, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -826,7 +856,7 @@ jobs:
           # （或 opt-in 开关关闭），记 NOT-SELECTED 而不是静默省略。
           for pair in \
             'test-squid-function:P1-P5' 'test-squid-concurrency:P6' 'test-squid-vllm:P7' \
-            'test-squid-parity:W1' 'test-squid-upstream:P8' 'test-squid-imagebuild:B1' \
+            'test-squid-parity:W1' 'test-squid-fallback:W8' 'test-squid-upstream:P8' 'test-squid-imagebuild:B1' \
             'test-squid-cabundle:W3' 'test-squid-tools:T1-T2' 'test-squid-miss-p95:K6' \
             'test-squid-gitcode:W2' 'test-squid-stale-index:K2' 'test-squid-pip-metadata:K3' \
             'test-squid-apt-byhash:K4' 'test-squid-K5:K5' \

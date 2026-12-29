@@ -83,6 +83,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | W3 | no_proxy × CA 注入矩阵（排他/union/追加、直连域绕行） | `run-suite.sh --mode cabundle` | test-squid / cabundle、container-cabundle（W3-c） | 默认（`bundle_fix`、`np_strict`） | TLS-FAIL / NO_PROXY-MISS 判红 |
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
+| W8 | squid.fallbackProxy 四个 input URL 是否全路径回退成功（客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；非 fallback 策略整阶段 SKIP |
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
@@ -224,6 +225,62 @@ gy-006 的 squid 启用 `url_rewrite_program`：客户端零镜像配置，官�
 | openeuler-repomd | 规则10：yum host 交换 | `<repomd` |
 | rustup-manifest / rustup-init | 规则10a：huaweicloud 固定映射 | `manifest-version` / HEAD 200 |
 | NEG conda-nocloud（故意错映射，直连镜像） | R14 负样本 | 期望 404/403：证明判定方法有效 |
+
+### fallback 组（squid.fallbackProxy 回退代理，W8）
+
+被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3499 （chart 0.1.46，
+gy-006 revision 166）。`squid.fallbackProxy` **只接管四个 input URL**（rust 含 crates），
+其余源仍走 urlRewrite helper（无 fallback）：
+
+1. `https://download.pytorch.org/whl/cpu`（索引、canonical wheel、`/pytorch-wheels/`、依赖页 `/pypi-packages/`）；
+2. rust（含 crates）：`static.rust-lang.org`、`sh.rustup.rs`、`index.crates.io`、`static.crates.io`；
+3. `https://mirror.sjtu.edu.cn` 的 `/pytorch-wheels/` 与 `/pypi-packages/`（域名 AND 路径 ACL）；
+4. `https://mirrors.huaweicloud.com` 的 `/repository/pypi/simple/` 与 `/repository/pypi/packages/`。
+
+策略自适应：脚本用 `X-Fallback-Proxy: 1` 识别 fallback 策略（cache-buster 探测，避免旧缓存
+干扰）；rewrite / direct 集群两个 phase 直接 `exit 2` → run_timed 记 SKIP、job 绿。
+
+**A. 客户端路径**（`fallback-paths`，经 squid → fallback sidecar；`curl -sS` 不加 `-L`）：
+
+| 检查点 | 判定 |
+|---|---|
+| DPO 输入：`/whl/cpu/` 索引、`/whl/cpu/torch/` 包页、`/pytorch-wheels/cpu/`、`/pytorch-wheels/cpu/torch/` | GET 200 + `X-Fallback-Proxy: 1`；页面不得含 `download-r2.pytorch.org` / `ftp.sjtu.edu.cn` / `mirror.sjtu.edu.cn/pytorch-wheels` 绝对链接 |
+| DPO canonical wheel（版本从 `/whl/cpu/torch/` 页面动态解析，取最新 `torch-2.x+.*x86_64.whl`） | Range `0-10` 必须 206（无 3xx 逃逸）+ fallback 头 + ZIP 魔数 `504b0304` |
+| DPO 依赖页 `/whl/cpu/filelock/` + 解析出的 root-relative `/pypi-packages/...`（去 `#sha256`） | 依赖页 200 + fallback 头；包 Range 0-10 → 206 + fallback 头 + ZIP 魔数 |
+| mirror.sjtu 输入：`/pytorch-wheels/cpu/`、`/pytorch-wheels/cpu/torch/`、`/pytorch-wheels/cpu/<wheel>`、依赖页 `/pypi-packages/...` | 200/206 + fallback 头 + 页面无禁止绝对链接；跨 mirror→ftp→s3 内部跟随，客户端不见 3xx |
+| rust：`channel-rust-stable.toml` | 200 + fallback 头；所有 `url`/`xz_url` 必须是 `https://static.rust-lang.org/`，无 `repo.huaweicloud.com/rustup` / `mirrors.ustc.edu.cn/rust-static` / `mirrors.huaweicloud.com/rustup` |
+| rust：manifest 解析出的 dist tarball；`/rustup/dist/x86_64-unknown-linux-gnu/rustup-init` | Range 0-10 → 206 + fallback 头 + gzip / ELF 魔数；`rustup-init` 不断言版本/大小（华为云可能旧版） |
+| `sh.rustup.rs` | 200 + fallback 头 + 内容含 `rustup-init` |
+| crates：`index.crates.io/config.json`、`/se/rd/serde`、`/crates/serde/<ver>/download`、canonical `/crates/serde/serde-<ver>.crate` | config.json `dl == https://static.crates.io/crates`；sparse index 含 `"vers"`；版本取最新非 yank；两个对象 Range 0-10 → 206 + fallback 头 + gzip 魔数 |
+| mirrors.huaweicloud 输入：`/repository/pypi/simple/requests/` + 解析出的 `../../packages/...` 真实包 | 200 + fallback 头；包 Range 0-10 → 206 + fallback 头 + 对应魔数（tar.gz gzip / zip） |
+| 负向（helper 边界）：`pypi.org/simple/requests/`、`registry.npmjs.org/lodash`、`repo.openeuler.org/.../repomd.xml`、`mirrors.huaweicloud.com/openeuler/.../repomd.xml`、`mirror.sjtu.edu.cn/` | 200 且**无** `X-Fallback-Proxy`；pypi 页还须为 helper 镜像形态 `../../packages/` 且无 `files.pythonhosted.org` |
+
+缓存规避：可变索引（simple / config.json / manifest / PyTorch index 页）带
+`Cache-Control: no-cache` 复验；对象用 Range 0-10；canonical wheel 与 crates 版本分别从
+`/whl/cpu/torch/` 与 sparse index 动态取最新（通常 MISS）；每条请求日志打印 URL、HTTP code、
+`X-Fallback-Proxy` 有无、Cache-Status 与内容检查结果。
+
+**B. 上游 tier 可达性**（`fallback-tiers`）：runner 侧无故障注入机制（不改集群配置；fallback
+触发逻辑由 chart 单测 + 本地强制失败注入覆盖），因此对每条 tier 实际 URL 用
+`curl --noproxy '*' -sS` 直连验证「该 tier URL 本身可用」，不要求 fallback 头；直连连接
+不可达时，对未被 fallback/helper 改写的 tier 允许改用经 squid 代理并标注 `via-proxy`。
+连接不可达、已知现状（USTC rust dist tarball 403、USTC `/pypi/packages/` 403、
+DPO `/pypi-packages/` 403/404）记 WARN；预期 200/206 却返回异常业务码/内容才判红。
+
+- PyTorch：mirror index/wheel（302→ftp）、ftp index/torch/wheel（301→s3）、s3 wheel（206）、
+  DPO index/包页/wheel（200/206）、`files.pythonhosted.org/packages/...`（206）；
+- rust：华为云 / USTC / 官方 manifest（200）；华为云 / USTC / 官方 dist tarball（华为云/官方 206，
+  USTC 已知 403）；rustup-init 三 tier（200/206）；`rustup-init.sh` 三 tier（200）；
+- crates：rsproxy / USTC / 官方 config 与 sparse index（200）；同一 serde 版本的 USTC / 阿里云
+  download、NJU canonical、官方 download / canonical（206）；
+- pypi：simple 的 repo / USTC / NJU / pypi.org（200）；同一真实包的 repo / NJU /
+  `files.pythonhosted.org`（206）、USTC packages（已知 403）；
+- mirror.sjtu 输入：`mirror /pypi-packages`（302→ftp）、`ftp /pypi-packages`（301→s3）、
+  s3（206）、DPO `/pypi-packages`（已知 403/404，记录现状）。
+
+故障注入边界：本用例不杀主 tier；「主 tier 失败 → 回退下一级」由 chart 侧
+`tests/test_squid_source_fallback.py` 与 PR #3499 记录的本地强制失败注入验证；集成层负责
+证明全部客户端路径端到端成功 + 全部 tier 上游 URL 真实可达。
 
 ### tools 组（真实工具链 e2e：no-mirror 移植 + 上游仓库 CI 现状复刻）
 
