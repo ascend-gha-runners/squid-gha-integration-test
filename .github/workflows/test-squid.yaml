@@ -14,6 +14,10 @@
 #                  mirrors.huaweicloud pypi；客户端路径 200/206 + X-Fallback-Proxy: 1
 #                  + 内容归一化 + 上游 tier 可达性；A4 按探测自适应；非 fallback 策略
 #                  整阶段 SKIP）
+#   rust-manifest —— rust manifest 与 .toml.sha256 一致性回归（W11：经 squid 取回
+#                  static.rust-lang.org 的 stable + 动态 versioned manifest，sha256
+#                  必须等于同 run 取回的 .toml.sha256 第一字段；无论 fallback on/off、
+#                  helper 改道/直连均有效；另验 sh.rustup.rs / crates config.json）
 #   upstream    —— 上游通道健康（META R17：gh-proxy 延迟预算（A/B 对照）、
 #                  read_timeout 数据留档；Actions 构件通道已入 NO_PROXY 直连，
 #                  不测不过 squid 的流量）
@@ -45,6 +49,8 @@
 #   only=lfs-storeid       → 同上（job id）
 #   only=w8                → 只跑 fallbackProxy 回退代理（编号）
 #   only=fallback          → 同上（job id）
+#   only=w11               → 只跑 rust manifest 校验和回归（编号）
+#   only=rust-manifest     → 同上（job id）
 #   only=k5,p7             → 两条一起
 # 编号规则：面+序号（P 代理基础 / K 缓存语义 / W 重写路由 / T 真实工具链 /
 # G git 服务 / B 构建网络 / O 运维探针），层级后缀 -r runner / -c CANN / -e openEuler。
@@ -61,7 +67,7 @@ on:
         required: false
         default: '["linux-amd64-cpu-2", "gy-006"]'
       only:
-        description: '只跑指定用例（逗号分隔的编号或 job id，如 k5、lfs-storeid、w8 或 fallback；空=全跑）'
+        description: '只跑指定用例（逗号分隔的编号或 job id，如 k5、lfs-storeid、w8、w11 或 rust-manifest；空=全跑）'
         required: false
         default: ''
       ladder:
@@ -335,6 +341,10 @@ jobs:
 
   parity:
     name: 透明重写同构校验（tool-17 全量）
+    # 2026-12-29 适配：gh-git-info-refs 的 302→git-cdn 判定对 direct 策略也放行
+    # （hk-001 是 mirror.enabled=false + gitCdn.enabled=true 的合法组合；仅 302 且
+    # Location 命中集群 git-cdn 即通过，302 到其它位置/非 gitCdn 直连集群仍按原断言）。
+    # gy-003 tool-17 的 nju 429（4 项 conda 全 429）属上游限流，外部原因不改断言。
     if: ${{ github.event_name == 'pull_request' || inputs.only == '' || contains(format(',{0},', inputs.only), ',w1,') || contains(format(',{0},', inputs.only), ',parity,') }}
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-amd64-cpu-2", "gy-006"]' || inputs.runner) }}
     steps:
@@ -375,6 +385,36 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: test-squid-fallback
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
+
+  rust-manifest:
+    name: rust manifest 校验和回归（W11）
+    # ascend-ci-deployment 2026-12-29 rustup manifest 校验和事故回归守卫
+    # （issue https://github.com/opensourceways/ascend-ci-deployment/issues/3655）：
+    # ascend-ci-deployment#3499 启用 fallbackProxy 后，domestic rust manifest 主 tier 华为云的
+    # channel-rust-*.toml 被 sub_filter 归一化成 official 字节，但 .toml.sha256 不命中
+    # manifest location 正则、落 location / 走华为云返回华为云哈希 → rustup 报
+    # checksum failed expected 900c calculated 821f。ascend-ci-deployment#3656 已暂关全集群
+    # fallback；ascend-ci-deployment#3654 拟把 rust/crates 移出 fallback（open）。
+    # 核心断言：经 squid 取回 manifest 的 sha256 必须 == 同 run 取回 .toml.sha256 的
+    # 第一字段，不等即判红（fallback 开且旧 rust 逻辑必红；当前 fallback 关走
+    # helper（华为云同源自洽）/直连 official 应绿）。另验 manifest 形状 +
+    # sh.rustup.rs + index.crates.io/config.json；同时测 stable 与动态 versioned。
+    if: ${{ github.event_name == 'pull_request' || inputs.only == '' || contains(format(',{0},', inputs.only), ',w11,') || contains(format(',{0},', inputs.only), ',rust-manifest,') }}
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-amd64-cpu-2", "gy-006"]' || inputs.runner) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 rust manifest 校验和回归
+        run: bash test-squid/run-suite.sh --mode rust-manifest
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-rust-manifest
           path: /tmp/test-squid-results/
           if-no-files-found: warn
 
@@ -823,7 +863,7 @@ jobs:
   summary:
     name: 汇总
     timeout-minutes: 10
-    needs: [function, concurrency, vllm, parity, fallback, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
+    needs: [function, concurrency, vllm, parity, fallback, rust-manifest, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -859,7 +899,7 @@ jobs:
           # （或 opt-in 开关关闭），记 NOT-SELECTED 而不是静默省略。
           for pair in \
             'test-squid-function:P1-P5' 'test-squid-concurrency:P6' 'test-squid-vllm:P7' \
-            'test-squid-parity:W1' 'test-squid-fallback:W8' 'test-squid-upstream:P8' 'test-squid-imagebuild:B1' \
+            'test-squid-parity:W1' 'test-squid-fallback:W8' 'test-squid-rust-manifest:W11' 'test-squid-upstream:P8' 'test-squid-imagebuild:B1' \
             'test-squid-cabundle:W3' 'test-squid-tools:T1-T2' 'test-squid-miss-p95:K6' \
             'test-squid-gitcode:W2' 'test-squid-stale-index:K2' 'test-squid-pip-metadata:K3' \
             'test-squid-apt-byhash:K4' 'test-squid-K5:K5' \

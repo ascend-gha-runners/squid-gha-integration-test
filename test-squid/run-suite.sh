@@ -24,6 +24,10 @@
 #                      mirrors.huaweicloud pypi；客户端路径 200/206 + X-Fallback-Proxy: 1
 #                      + 内容归一化 + 上游 tier 可达性；A4 按探测自适应；非 fallback
 #                      策略整阶段 SKIP）
+#       rust-manifest —— rust manifest 与 .toml.sha256 一致性回归（W11：
+#                      static.rust-lang.org 的 stable + 动态 versioned manifest 经
+#                      squid 取回后 sha256 必须等于 .toml.sha256 第一字段；fallback
+#                      on/off、helper/直连均有效；另验 sh.rustup.rs / crates config.json）
 #
 # 用法：
 #   bash test-squid/run-suite.sh --mode function
@@ -800,14 +804,21 @@ ck_git_rewrite() {
     # 新策略（PR #2470，gy-006）：client-first bump 下 rewrite 到 http 会被 Squid 强制
     # TLS 打挂，改为 helper 对初始 GET 返回 302，把 clone 就近甩到集群内 git-cdn。
     # 判定：302 + Location 命中 git-cdn base = 重写生效。
-    if [ "$REWRITE_POLICY" != "direct" ] && [ "$code" = "302" ]; then
+    # 2026-12-29 适配（fallback 关闭后暴露）：urlRewrite.gitCdn.enabled 与
+    # mirror.enabled 解耦——hk-001 是「mirror.enabled=false（policy=direct）+
+    # gitCdn enabled=true」的合法组合，github clone 初始 GET 仍按设计 302 →
+    # git-cdn（此前 fallback 开着时 policy=fallback 分支接受 302，关闭后误入
+    # direct 分支只认 200 才红）。因此 302 分支对所有策略开放，但 Location 必须
+    # 命中集群内 git-cdn；direct 下若 302 到其它位置仍判红（防意外重写/跳转）；
+    # 真正非 gitCdn 的直连集群会返回 200，继续走下方 direct 源站直连断言，不受影响。
+    if [ "$code" = "302" ]; then
         local loc
         loc=$(grep -i '^location:' "$hdr" 2>/dev/null | tr -d '\r' | sed 's/^[Ll]ocation: *//')
         case "$loc" in
             *git-cdn-service*.svc.cluster.local:8000*)
-                echo "✓ git-info-refs 302 → git-cdn（新策略生效：$loc）"; P_PASS=$((P_PASS+1)); return 0 ;;
+                echo "✓ git-info-refs 302 → git-cdn（gitCdn 302 生效：$loc；policy=$REWRITE_POLICY）"; P_PASS=$((P_PASS+1)); return 0 ;;
             *)
-                echo "✗ git-info-refs 302 但 Location 未命中 git-cdn（$loc）"; P_FAIL=$((P_FAIL+1)); return 1 ;;
+                echo "✗ git-info-refs 302 但 Location 未命中 git-cdn（$loc；policy=$REWRITE_POLICY）"; P_FAIL=$((P_FAIL+1)); return 1 ;;
         esac
     fi
     if [ "$code" != "200" ]; then
@@ -1519,6 +1530,263 @@ fallback-tiers() {
 }
 
 
+
+# =============================================================================
+# rust-manifest 组（rust manifest 与 .toml.sha256 一致性回归，W11）
+#
+# 事故（2026-12-29，ascend-ci-deployment#3655）：ascend-ci-deployment#3499 启用
+# squid.fallbackProxy 后，domestic rust manifest 主 tier 华为云的
+# channel-rust-*.toml 内 URL 指向 http://repo.huaweicloud.com/rustup/...，sidecar
+# 用 sub_filter 归一化成 official 字节（channel-rust-1.95.toml sha256 821f…），
+# 但 .toml.sha256 不命中 manifest location 正则、落 location / 走华为云返回
+# 华为云哈希（900c…）→ rustup 报 "checksum failed expected 900c calculated 821f"。
+# 止血：ascend-ci-deployment#3656 已把全集群 fallbackProxy.enabled 置 false（当前应绿：国内
+# helper 把 static.rust-lang.org → mirrors.huaweicloud.com/rustup，manifest 与
+# .sha256 同源自洽；hk 等 mirror=false 直连 official 亦自洽）；ascend-ci-deployment#3654 拟把
+# rust/crates 移出 fallback（open）。若集群仍开 fallback 且带旧 rust 逻辑，本组
+# 必红（manifest 与 .toml.sha256 不一致）。
+#
+# 核心断言（A）：经 squid（runner 注入 HTTP(S)_PROXY + CA，不显式 -x / 不
+# --noproxy）取回 channel-rust-stable.toml 与动态 versioned manifest，计算 body
+# sha256 必须等于同 run 取回的 <manifest>.sha256 第一字段；不等即判红，并打印
+# expected/calculated 与响应头（X-Fallback-Proxy / Cache-Status / Server）。同时
+# 校验 manifest 基本形状（manifest-version / [pkg.rust]）。
+# 边界（不要误判）：不断言 manifest 内 URL host 必须是 static.rust-lang.org
+# ——helper 模式下华为云 manifest 内嵌 http://repo.huaweicloud.com/rustup/...
+# 或 https://mirrors.huaweicloud.com/rustup/... 是合法旧行为；也不要求
+# X-Fallback-Proxy（fallback 关闭时无该头）。
+# 附加断言（B）：sh.rustup.rs 200 且含 rustup-init；index.crates.io/config.json
+# 200 且 JSON 可解析（含 dl / api）。
+# cache-buster：manifest / .sha256 均带同一 run 唯一 query（+ Cache-Control:
+# no-cache / Pragma: no-cache）避开 10min TTL 旧缓存；若源站/镜像对 query 返回
+# 非 2xx，自动回退裸 URL + no-cache 重试（query 仅用于绕缓存，不应改变内容）。
+# 版本：从 stable manifest 的 [pkg.rust] version 动态解析（如 1.101.0），依次
+# 尝试 channel-rust-<major.minor>.toml 与 channel-rust-<full>.toml。
+# =============================================================================
+
+RM_PASS=0; RM_FAIL=0
+RM_DIR="$RESULTS_DIR/rust-manifest"
+RM_LOG="$RESULTS_DIR/rust-manifest.log"
+RM_EVIDENCE="$RESULTS_DIR/rust-manifest.tsv"
+RM_BASE="${RM_BASE:-https://static.rust-lang.org/dist}"
+
+rm_init() {
+    mkdir -p "$RM_DIR"
+    [ -f "$RM_EVIDENCE" ] || printf 'check\tmanifest_url\tcode\tcalculated_sha256\texpected_sha256\theaders\n' > "$RM_EVIDENCE"
+    [ -f "$RM_LOG" ] || : > "$RM_LOG"
+}
+
+rm_header_all() {  # 多跳 -L 时保留全部匹配行（X-Fallback-Proxy / Cache-Status）
+    local hdr=$1 v
+    v=$(grep -iE '^(x-fallback-proxy|cache-status|server):' "$hdr" 2>/dev/null | tr -d '\r' | tr '\n' ';')
+    printf '%s' "${v:-无}"
+}
+
+rm_fetch() {  # rm_fetch <hdr> <body> <url> [bust:1] —— 经 squid（不显式 -x / 不 --noproxy），-L 跟随
+    local hdr=$1 body=$2 url=$3 bust=${4:-1}
+    local stamp="$RM_STAMP" target="$url" sep='?' code out attempt
+    case "$url" in *\?*) sep='&' ;; esac
+    [ "$bust" = 1 ] && target="${url}${sep}w11_cb=${stamp}"
+    rm -f "$hdr" "$body"
+    for attempt in 1 2 3; do
+        out=$(curl -sS -L --max-time 120 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+            -D "$hdr" -o "$body" -w '%{http_code} %{time_total}' "$target" 2>>"$RM_LOG")
+        code=${out%% *}; [ -n "$code" ] || code=000
+        RM_LAST_TIME=${out##* }; [ "$RM_LAST_TIME" != "$code" ] || RM_LAST_TIME=0
+        case "$code" in
+            000|502|503|504) [ "$attempt" -lt 3 ] && { sleep 2; continue; } ;;
+        esac
+        break
+    done
+    if [ "$bust" = 1 ]; then
+        case "$code" in
+            2*) : ;;
+            *)
+                # query 被判非 2xx（极少数镜像/源站策略）→ 回退裸 URL + no-cache 重试
+                target="$url"; rm -f "$hdr" "$body"
+                for attempt in 1 2 3; do
+                    out=$(curl -sS -L --max-time 120 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+                        -D "$hdr" -o "$body" -w '%{http_code} %{time_total}' "$target" 2>>"$RM_LOG")
+                    code=${out%% *}; [ -n "$code" ] || code=000
+                    RM_LAST_TIME=${out##* }; [ "$RM_LAST_TIME" != "$code" ] || RM_LAST_TIME=0
+                    case "$code" in
+                        000|502|503|504) [ "$attempt" -lt 3 ] && { sleep 2; continue; } ;;
+                    esac
+                    break
+                done
+                ;;
+        esac
+    fi
+    printf '%s\t%s\t%s\n' "$target" "$code" "${RM_LAST_TIME:-0}" >> "$PROBES"
+    printf '%s' "$code"
+}
+
+rm_sha_field() {  # 取 .sha256 第一字段并小写（去掉可能的 * 前缀 / CR）
+    local body=$1 v
+    v=$(head -c 512 "$body" 2>/dev/null | tr -d '\r' | awk 'NF{print $1; exit}')
+    v=${v#\*}
+    printf '%s' "$v" | tr 'A-F' 'a-f'
+}
+
+rm_manifest_shape_ok() {  # 返回 0=形状 OK；失败时打印原因
+    local body=$1
+    grep -qE '^manifest-version[[:space:]]*=' "$body" 2>/dev/null || { echo "缺 manifest-version 头（可能不是 TOML manifest）"; return 1; }
+    grep -qE '^\[pkg\.rust\]' "$body" 2>/dev/null || { echo "缺 [pkg.rust] 段"; return 1; }
+    awk '/^\[pkg\.rust\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{found=1} END{exit found?0:1}' "$body" 2>/dev/null \
+        || { echo "[pkg.rust] 缺 version 字段"; return 1; }
+    return 0
+}
+
+rm_compare_manifest() {  # rm_compare_manifest <name> <manifest_url> [bust:1]
+    local name=$1 murl=$2 bust=${3:-1}
+    local mhdr="$RM_DIR/$name.manifest.hdr" mbody="$RM_DIR/$name.manifest.body"
+    local shdr="$RM_DIR/$name.sha256.hdr" sbody="$RM_DIR/$name.sha256.body"
+    local mcode scode calc expected hdrs shape_err
+    mcode=$(rm_fetch "$mhdr" "$mbody" "$murl" "$bust")
+    if [ "$mcode" != "200" ]; then
+        echo "❌ $name: manifest GET=$mcode（期望 200）url=$murl headers=$(rm_header_all "$mhdr")"
+        RM_FAIL=$((RM_FAIL+1)); return 1
+    fi
+    scode=$(rm_fetch "$shdr" "$sbody" "${murl}.sha256" "$bust")
+    if [ "$scode" != "200" ]; then
+        echo "❌ $name: .sha256 GET=$scode（期望 200）url=${murl}.sha256 headers=$(rm_header_all "$shdr")"
+        RM_FAIL=$((RM_FAIL+1)); return 1
+    fi
+    calc=$(sha256_of "$mbody")
+    expected=$(rm_sha_field "$sbody")
+    hdrs=$(rm_header_all "$mhdr")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$murl" "$mcode" "${calc:-空}" "${expected:-空}" "$hdrs" >> "$RM_EVIDENCE"
+    if [ -z "$calc" ] || [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "❌ $name: checksum 字段格式异常（calculated=${calc:-空} expected=${expected:-空}；.sha256 首行: $(head -1 "$sbody" 2>/dev/null | tr -d '\r')）"
+        RM_FAIL=$((RM_FAIL+1)); return 1
+    fi
+    if [ "$calc" != "$expected" ]; then
+        echo "❌ $name: checksum mismatch —— expected=$expected calculated=$calc"
+        echo "   manifest : GET=$mcode size=$(wc -c < "$mbody" 2>/dev/null | tr -d ' ')B url=$murl"
+        echo "   sha256   : GET=$scode body=$(head -1 "$sbody" 2>/dev/null | tr -d '\r') url=${murl}.sha256"
+        echo "   headers  : $hdrs"
+        echo "   rustup 将报 checksum failed（expected $expected calculated $calc）；检查 squid fallback/helper 是否让 manifest 与 .sha256 走了不同 tier"
+        RM_FAIL=$((RM_FAIL+1)); return 1
+    fi
+    if ! shape_err=$(rm_manifest_shape_ok "$mbody" 2>&1); then
+        echo "❌ $name: manifest 形状异常（$shape_err）url=$murl headers=$hdrs"
+        RM_FAIL=$((RM_FAIL+1)); return 1
+    fi
+    echo "✅ $name: manifest sha256 == .toml.sha256 ($calc；size=$(wc -c < "$mbody" 2>/dev/null | tr -d ' ')B) headers=$hdrs"
+    RM_PASS=$((RM_PASS+1)); return 0
+}
+
+rust-manifest-stable() {
+    RM_PASS=0; RM_FAIL=0; rm_init
+    RM_STAMP="$(date +%s)-$$-${RANDOM}"
+    echo "--- A1. channel-rust-stable.toml 与 .toml.sha256 一致性（经 squid；cache-buster=$RM_STAMP）---"
+    rm_compare_manifest rust-manifest-stable "$RM_BASE/channel-rust-stable.toml" || true
+    # 留档 stable body 供 versioned 阶段解析 [pkg.rust] version（失败不影响后续阶段）
+    [ -s "$RM_DIR/rust-manifest-stable.manifest.body" ] && \
+        cp -f "$RM_DIR/rust-manifest-stable.manifest.body" "$RM_DIR/stable.body"
+    echo "RESULT: pass=$RM_PASS fail=$RM_FAIL"
+    [ "$RM_FAIL" -eq 0 ] && echo "✅ rust manifest（stable）校验和一致性通过"
+    [ "$RM_FAIL" -eq 0 ] || return 1
+}
+
+rust-manifest-versioned() {
+    RM_PASS=0; RM_FAIL=0; rm_init
+    RM_STAMP="$(date +%s)-$$-${RANDOM}"
+    local stable_body="$RM_DIR/stable.body" ver mm
+    local -a cands=()
+    if [ ! -s "$stable_body" ]; then
+        # 单独跑该阶段（或 stable 阶段未留下 body）时重新取 stable manifest 解析版本
+        local hdr="$RM_DIR/versioned-stable.hdr" body="$RM_DIR/versioned-stable.body" code
+        code=$(rm_fetch "$hdr" "$body" "$RM_BASE/channel-rust-stable.toml" 1)
+        echo "--- 重新取 stable manifest 解析 version：GET=$code ---"
+        [ "$code" = "200" ] && [ -s "$body" ] && stable_body="$body"
+    fi
+    if [ -z "${stable_body:-}" ] || [ ! -s "$stable_body" ]; then
+        echo "❌ rust-manifest-versioned: 无法取得 stable manifest，不能解析 versioned channel 版本"
+        RM_FAIL=$((RM_FAIL+1)); echo "RESULT: pass=$RM_PASS fail=$RM_FAIL"; return 1
+    fi
+    ver=$(awk '/^\[pkg\.rust\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{print; exit}' "$stable_body" 2>/dev/null | sed -n 's/.*"\([0-9][0-9]*\.[0-9][0-9.]*\).*/\1/p')
+    if [ -z "$ver" ]; then
+        echo "❌ rust-manifest-versioned: 无法从 stable manifest 的 [pkg.rust] version 解析版本号"
+        RM_FAIL=$((RM_FAIL+1)); echo "RESULT: pass=$RM_PASS fail=$RM_FAIL"; return 1
+    fi
+    mm="${ver%.*}"
+    [ "$mm" != "$ver" ] && cands+=("$mm")
+    cands+=("$ver")
+    echo "--- A2. versioned manifest 与 .toml.sha256 一致性（stable [pkg.rust] version=$ver；候选 ${cands[*]}）---"
+    local cand picked="" code all404=1
+    for cand in "${cands[@]}"; do
+        local url="$RM_BASE/channel-rust-$cand.toml"
+        code=$(rm_fetch "$RM_DIR/versioned-$cand.hdr" "$RM_DIR/versioned-$cand.body" "$url" 1)
+        echo "  候选 channel-rust-$cand.toml → GET=$code"
+        case "$code" in
+            200) picked="$cand"; break ;;
+            404) : ;;
+            *) all404=0 ;;
+        esac
+    done
+    if [ -z "$picked" ]; then
+        if [ "$all404" = 1 ]; then
+            echo "⚠️ versioned channel 候选均 404（${cands[*]}）——上游 manifest 命名变化，跳过（SKIP，不判红）"
+            echo "RESULT: pass=$RM_PASS fail=$RM_FAIL"
+            return 2
+        fi
+        echo "❌ rust-manifest-versioned: versioned channel 候选均不可用（${cands[*]}）"
+        RM_FAIL=$((RM_FAIL+1)); echo "RESULT: pass=$RM_PASS fail=$RM_FAIL"; return 1
+    fi
+    rm_compare_manifest "rust-manifest-versioned-$picked" "$RM_BASE/channel-rust-$picked.toml" || true
+    echo "RESULT: pass=$RM_PASS fail=$RM_FAIL"
+    [ "$RM_FAIL" -eq 0 ] && echo "✅ rust manifest（versioned $picked）校验和一致性通过"
+    [ "$RM_FAIL" -eq 0 ] || return 1
+}
+
+rust-surface() {
+    RM_PASS=0; RM_FAIL=0; rm_init
+    RM_STAMP="$(date +%s)-$$-${RANDOM}"
+    local hdr body code dl api
+    echo "--- B1. sh.rustup.rs（经 squid；helper→华为云 rustup-init.sh / 直连 official）---"
+    hdr="$RM_DIR/sh-rustup.hdr"; body="$RM_DIR/sh-rustup.body"
+    code=$(rm_fetch "$hdr" "$body" "https://sh.rustup.rs" 0)
+    if [ "$code" != "200" ]; then
+        echo "❌ sh-rustup-rs: GET=$code（期望 200）headers=$(rm_header_all "$hdr")"
+        RM_FAIL=$((RM_FAIL+1))
+    elif ! grep -q 'rustup-init' "$body" 2>/dev/null; then
+        echo "❌ sh-rustup-rs: GET=200 但内容缺 rustup-init（非 rustup bootstrap 脚本；size=$(wc -c < "$body" | tr -d ' ')B）"
+        RM_FAIL=$((RM_FAIL+1))
+    else
+        echo "✅ sh-rustup-rs: GET=200 含 rustup-init（size=$(wc -c < "$body" | tr -d ' ')B）headers=$(rm_header_all "$hdr")"
+        RM_PASS=$((RM_PASS+1))
+    fi
+    printf 'sh-rustup-rs\t%s\t%s\t%s\t%s\t%s\n' "https://sh.rustup.rs" "$code" "-" "-" "$(rm_header_all "$hdr")" >> "$RM_EVIDENCE"
+
+    echo "--- B2. index.crates.io/config.json（经 squid；helper→rsproxy / 直连 official，均应为合法 JSON）---"
+    hdr="$RM_DIR/crates-config.hdr"; body="$RM_DIR/crates-config.body"
+    code=$(rm_fetch "$hdr" "$body" "https://index.crates.io/config.json" 0)
+    if [ "$code" != "200" ]; then
+        echo "❌ crates-config: GET=$code（期望 200）headers=$(rm_header_all "$hdr")"
+        RM_FAIL=$((RM_FAIL+1))
+    elif ! grep -q '"dl"' "$body" 2>/dev/null; then
+        echo "❌ crates-config: GET=200 但缺 \"dl\" 字段（非 crates config.json；size=$(wc -c < "$body" | tr -d ' ')B）"
+        RM_FAIL=$((RM_FAIL+1))
+    elif command -v python3 >/dev/null 2>&1; then
+        if dl=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d, dict); print(d.get("dl",""))' "$body" 2>>"$RM_LOG") && [ -n "$dl" ]; then
+            api=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("api",""))' "$body" 2>>"$RM_LOG")
+            echo "✅ crates-config: GET=200 JSON 可解析 dl=$dl api=${api:-无} headers=$(rm_header_all "$hdr")"
+            RM_PASS=$((RM_PASS+1))
+        else
+            echo "❌ crates-config: JSON 解析失败或 dl 为空（size=$(wc -c < "$body" | tr -d ' ')B）"
+            RM_FAIL=$((RM_FAIL+1))
+        fi
+    else
+        echo "✅ crates-config: GET=200 含 \"dl\"（python3 缺失，降级 grep 判定）headers=$(rm_header_all "$hdr")"
+        RM_PASS=$((RM_PASS+1))
+    fi
+    printf 'crates-config\t%s\t%s\t%s\t%s\t%s\n' "https://index.crates.io/config.json" "$code" "-" "-" "$(rm_header_all "$hdr")" >> "$RM_EVIDENCE"
+
+    echo "RESULT: pass=$RM_PASS fail=$RM_FAIL"
+    [ "$RM_FAIL" -eq 0 ] && echo "✅ rust 工具链外围（sh.rustup.rs / crates config.json）经 squid 通过"
+    [ "$RM_FAIL" -eq 0 ] || return 1
+}
 
 # pip 真实下载 + 安装 + import 验证（pypi 经 squid）
 tool-pip() {
@@ -2653,6 +2921,19 @@ elif [ "$MODE" = "fallback" ]; then
     run_timed meta-trace        "$LAYER" meta-trace
     run_timed fallback-paths    "$LAYER" fallback-paths
     run_timed fallback-tiers    "$LAYER" fallback-tiers
+elif [ "$MODE" = "rust-manifest" ]; then
+    # W11：rust manifest 与 .toml.sha256 一致性回归（2026-12-29 ascend-ci-deployment#3499
+    # fallback rustup checksum failed 事故；ascend-ci-deployment#3655 / 止血
+    # ascend-ci-deployment#3656 / 移出 ascend-ci-deployment#3654）。
+    # 经 squid（runner 注入代理，不 --noproxy）：stable + 动态 versioned manifest 的
+    # sha256 必须 == 同 run 取回的 .toml.sha256 第一字段；不等即判红——fallback 开
+    # （旧 rust 逻辑）必红，当前 fallback 关（helper/直连自洽）应绿。另验
+    # sh.rustup.rs 与 index.crates.io/config.json（rust 工具链外围）。
+    run_timed env-snapshot            "$LAYER" env-snapshot
+    run_timed meta-trace              "$LAYER" meta-trace
+    run_timed rust-manifest-stable    "$LAYER" rust-manifest-stable
+    run_timed rust-manifest-versioned "$LAYER" rust-manifest-versioned
+    run_timed rust-surface            "$LAYER" rust-surface
 elif [ "$MODE" = "upstream" ]; then
     # R17：上游通道健康（runner 层 only——gh-proxy 是 runner 环境关心的事；
     # Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量）
@@ -2762,7 +3043,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | fallback | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | fallback | rust-manifest | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
     exit 2
 fi
 

@@ -78,12 +78,13 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | K4 | apt by-hash 不可变索引是否被 deny 误伤 | `run-suite.sh --mode apt-byhash` | test-squid / apt-byhash | `apt_byhash=1` | by-hash 必须 HIT 且哈希==文件名；可变索引不得缓存 |
 | K5 | GitCode LFS/Release CDN 的 store_id 去 query 缓存键 | `repro-lfs-storeid.sh` | test-squid / lfs-storeid | `lfs_store_id=1`（单跑 `only=k5`） | 第二发不同签名命中=PASS；任一 phase FAIL 判红 |
 | K6 | MISS p95 假慢（broker 长轮询顶爆口径） | `repro-miss-p95.sh` | test-squid / miss-p95、container-miss-p95（K6-c） | 默认 | 全量 p95 落 hold 区间且排除 poll 后健康 |
-| W1 | 13 条透明重写规则是否同构 | `run-suite.sh --mode parity` | test-squid / parity | 默认（`stale_strict`） | 规则签名 + 负样本全绿 |
+| W1 | 13 条透明重写规则是否同构（策略自适应 rewrite/direct/fallback；direct+gitCdn 的 302→git-cdn 合法） | `run-suite.sh --mode parity` | test-squid / parity | 默认（`stale_strict`） | 规则签名 + 负样本全绿；`gh-git-info-refs` 允许 302→git-cdn（Location 须命中集群 git-cdn），direct 非 gitCdn 仍须 200 源站直连 |
 | W2 | gitcode.com → 缓存后端 insteadOf 是否生效并有缓存收益 | `run-suite.sh --mode gitcode --container` | test-squid / gitcode | `gitcode=1`、`gitcode_backend` | 重写生效 + 第二次 clone 命中缓存 |
 | W3 | no_proxy × CA 注入矩阵（排他/union/追加、直连域绕行） | `run-suite.sh --mode cabundle` | test-squid / cabundle、container-cabundle（W3-c） | 默认（`bundle_fix`、`np_strict`） | TLS-FAIL / NO_PROXY-MISS 判红 |
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
 | W8 | squid.fallbackProxy 回退 input URL 是否全路径回退成功（默认 3 input；hk-001 等 4-input 集群另含 mirrors.huaweicloud pypi；客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；A4 按第 4 input 探测自适应（4-input 正向 header+真实包，3-input 负向直连 200 无头）；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；非 fallback 策略整阶段 SKIP |
+| W11 | rust manifest 与 `.toml.sha256` 是否自洽（2026-12-29 fallbackProxy rustup `checksum failed` 事故回归；fallback 开关/helper/直连均须一致） | `run-suite.sh --mode rust-manifest`（phase `rust-manifest-stable` / `rust-manifest-versioned` / `rust-surface`） | test-squid / rust-manifest | 默认（单跑 `only=w11` / `only=rust-manifest`） | **核心**：经 squid 取回 `channel-rust-stable.toml` 与动态 versioned manifest 的 sha256 必须等于同 run 取回 `.toml.sha256` 第一字段，不等即判红（打印 expected/calculated + `X-Fallback-Proxy`/`Cache-Status`/`Server`）；附 manifest 形状 + `sh.rustup.rs` 200+`rustup-init` + `index.crates.io/config.json` 200 JSON；不要求 `X-Fallback-Proxy`、不断言 manifest URL host（helper 华为云 URL 合法）；versioned 候选全 404 记 SKIP |
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP；`tool-hf` 失败亦记 SKIP，见 tools 组） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
@@ -207,6 +208,15 @@ gy-006 的 squid 启用 `url_rewrite_program`：客户端零镜像配置，官�
 - `direct`（HK）：`crates-config-guard` 反向断言——镜像特征必须**缺席**（谁错误地
   给海外集群加了重写照样红）；其余检查点保持正向（验证直连内容完整性，魔数/共享
   签名对 origin 同样成立）
+  - **direct + gitCdn**（hk-001 等）：`urlRewrite.gitCdn.enabled=true` 与
+    `mirror.enabled=false` 解耦；github clone 初始 GET（`gh-git-info-refs`）返回
+    302 → 集群内 git-cdn 属合法设计（https://github.com/opensourceways/ascend-ci-deployment/pull/2470 ）。判定对所有策略放行「302 且
+    Location 命中 `git-cdn-service*.svc.cluster.local:8000`」；direct 下 302 到其它
+    位置仍判红；真正非 gitCdn 的直连集群返回 200 时继续走下方 direct 源站直连断言。
+    2026-12-29 fallback 全关后暴露：此前 fallback 开启时该 302 落入 `fallback` 分支
+    （非 direct）被接受，关闭后 `REWRITE_POLICY=direct` 只认 200 才误红。
+  - 注：gy-003 的 tool-17 失败为 nju 429 上游限流（4 项 conda 全 429），外部原因，
+    不改断言（待限流恢复后重跑）。
 - `fallback`（https://github.com/opensourceways/ascend-ci-deployment/pull/3499 全源回退代理）：`crates-config-guard` 正向断言 dl 已改写为
   `static.crates.io/crates`；其余按 rewrite 策略断言（conda→nju、git-cdn 302 等）
 
@@ -292,6 +302,52 @@ DPO `/pypi-packages/` 403/404）记 WARN；预期 200/206 却返回异常业务�
 故障注入边界：本用例不杀主 tier；「主 tier 失败 → 回退下一级」由 chart 侧
 `tests/test_squid_source_fallback.py` 与 PR #3499 记录的本地强制失败注入验证；集成层负责
 证明全部客户端路径端到端成功 + 全部 tier 上游 URL 真实可达。
+
+### rust-manifest 组（rust manifest 与 `.toml.sha256` 一致性回归，W11）
+
+背景（2026-12-29，https://github.com/opensourceways/ascend-ci-deployment/issues/3655 ）：
+PR https://github.com/opensourceways/ascend-ci-deployment/pull/3499 启用
+`squid.fallbackProxy` 后，domestic rust manifest 主 tier 华为云的
+`channel-rust-*.toml` 内 URL 指向 `http://repo.huaweicloud.com/rustup/...`，sidecar 用
+`sub_filter` 归一化成 official 字节（`channel-rust-1.95.toml` sha256 `821f…`），但
+`.toml.sha256` 不命中 manifest location 正则、落 `location /` 走华为云返回华为云哈希
+（`900c…`）→ rustup 报 `checksum failed expected 900c calculated 821f`。止血 PR
+https://github.com/opensourceways/ascend-ci-deployment/pull/3656 已把全集群
+`squid.fallbackProxy.enabled` 置 `false`；定向移除 rust/crates fallback 的 PR
+https://github.com/opensourceways/ascend-ci-deployment/pull/3654 仍 open（CONFLICTING）。
+
+本组是**协议层回归守卫**，核心断言与 fallback 开关、helper/直连无关：
+
+- 当前（fallback 关闭）：国内集群 helper 把 `static.rust-lang.org` 改道
+  `mirrors.huaweicloud.com/rustup/`，manifest 与 `.toml.sha256` 均来自华为云、自洽
+  （900c/900c 或同源哈希）；hk-001 等 `mirror.enabled=false` 直连 official
+  （821f/821f）——都应 PASS；
+- 若集群开 fallback 且带旧 rust 逻辑（ascend-ci-deployment#3499 形态）：manifest 被 `sub_filter` 归一化成
+  official 字节、`.toml.sha256` 仍由华为云返回 → 两者不等 → **FAIL**（事故复现）；
+- 若 ascend-ci-deployment#3654 把 rust/crates 移出 fallback 后重新开启 fallback：行为回到 helper/直连，
+  仍 PASS。本组**不要求** `X-Fallback-Proxy` 头（关闭态没有），也**不断言** manifest
+  内 URL host 必须是 `static.rust-lang.org`（helper 模式下的华为云 URL 是合法旧行为）。
+
+触发：默认随全量/PR 运行；单跑 `gh workflow run test-squid.yaml --repo
+ascend-gha-runners/squid-gha-integration-test --ref <分支> -f only=w11`（或
+`-f only=rust-manifest`）。runner 层 only，默认 runner `linux-amd64-cpu-2, gy-006`。
+
+| 阶段 | 场景 | 判定 |
+|---|---|---|
+| `rust-manifest-stable` | 经 squid（runner 注入 `HTTP(S)_PROXY` + CA，不 `--noproxy`）取回 `https://static.rust-lang.org/dist/channel-rust-stable.toml` 与 `...toml.sha256`；两者均带同 run 唯一 query（`?w11_cb=…`）+ `Cache-Control: no-cache`，避开 manifest/`.sha256` 的 10min TTL 旧缓存；query 返回非 2xx 时自动回退裸 URL + no-cache 重试 | **核心**：`sha256(manifest body)` 必须等于 `.toml.sha256` 第一字段（64 hex），不等=**FAIL** 并打印 expected/calculated、manifest/sha 大小/URL、响应头（`X-Fallback-Proxy` / `Cache-Status` / `Server`）；manifest 基本形状须含 `manifest-version`、`[pkg.rust]` 与 `version`；GET 非 200 / 字段格式异常=**FAIL** |
+| `rust-manifest-versioned` | 从 stable manifest 的 `[pkg.rust] version` 动态解析版本（如 `1.101.0`），依次尝试 `channel-rust-<major.minor>.toml` 与 `channel-rust-<full>.toml`，对选中的 versioned manifest 重复上面的 sha256 一致性比对 | 同上（sha == `.sha256` + 形状）；候选全 404（上游命名变化）=SKIP（exit 2）不判红；其它错误=**FAIL** |
+| `rust-surface` | `sh.rustup.rs` 与 `index.crates.io/config.json` 经 squid GET（`Cache-Control: no-cache`，helper 下分别为华为云 rustup-init.sh / rsproxy，直连为 official） | `sh.rustup.rs` 200 且含 `rustup-init`；`config.json` 200 且合法 JSON（`dl` 非空，另留档 `api`）；非 200 / 缺签名 / JSON 解析失败=**FAIL** |
+
+证据（artifact `test-squid-rust-manifest`）：`rust-manifest.tsv`（check / manifest_url /
+code / calculated_sha256 / expected_sha256 / headers）+ `probes.tsv` +
+`rust-manifest-*.phase.log`。sha 不等时 phase log 直接给出 `expected=… calculated=…`
+与 `X-Fallback-Proxy` / `Cache-Status` 头，便于判断是 fallback sidecar 归一化、helper
+改道还是直连。
+
+边界：不做真实 `rustup toolchain install`（太重；真实消费者覆盖在 T1 `HEAVY=1` 的
+`tool-rustup` 与 fallback 开启时的 W8 rust 路径）；本组只验 manifest/校验文件/引导脚本
+与 crates config 的协议面自洽。本地冒烟（无 squid 时 `meta-trace` 预期 FAIL，只验逻辑）：
+`RESULTS_DIR=/tmp/w11-smoke bash test-squid/run-suite.sh --mode rust-manifest`。
 
 ### tools 组（真实工具链 e2e：no-mirror 移植 + 上游仓库 CI 现状复刻）
 
