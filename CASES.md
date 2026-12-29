@@ -84,6 +84,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
 | W8 | squid.fallbackProxy 回退 input URL 是否全路径回退成功（fallback 输入 = PyTorch `/whl/cpu`、`/pytorch-wheels/`、`/pypi-packages/` 与 mirror.sjtu；hk-001 等 4-input 集群另含 mirrors.huaweicloud pypi；**rust/crates 不在 fallback**，2026-12-29 移除；客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；A4 按第 4 input 探测自适应（4-input 正向 header+真实包，3-input 负向直连 200 无头）；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；rust/crates tier 仅作上游直连可达性参考；非 fallback 策略整阶段 SKIP |
+| W9 | squid.fallbackProxy.gitSmart 是否把 github/gitcode/atomgit 的 git smart clone/fetch（upload-pack）经 fallback peer → nginx → git-cdn 透传 Authorization，且不再 302、push/LFS 仍直连 origin | `run-suite.sh --mode git-smart`（phase `git-smart-paths` / `git-smart-bounds`） | test-squid / git-smart | 默认（单跑 `only=w9` / `only=git-smart`） | 正向：三 host upload-pack GET 200 + `X-Fallback-Proxy: 1` + 无 Location + git 广告；git ls-remote/浅克隆经代理成功且 trace 命中 fallback；github.token 有效 200 / 无效 401（Authorization 透传）；负向：receive-pack/LFS 无 fallback 头、无 git-cdn Location（直连异常记 WARN）；非 gitSmart 集群 SKIP |
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP；`tool-hf` 失败亦记 SKIP，见 tools 组） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
@@ -307,6 +308,60 @@ DPO `/pypi-packages/` 403）。
 故障注入边界：本用例不杀主 tier；「主 tier 失败 → 回退下一级」由 chart 侧
 `tests/test_squid_source_fallback.py` 与 PR #3499 记录的本地强制失败注入验证；集成层负责
 证明全部客户端路径端到端成功 + 全部 tier 上游 URL 真实可达。
+
+### git smart fallback 组（squid.fallbackProxy.gitSmart，W9）
+
+被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3638 （chart 0.1.47）。
+仅 gy-006 / hk-001 启用 `squid.fallbackProxy.gitSmart`（github / gitcode 两个开关；gy-006
+两个都开），同时关闭 `urlRewrite.gitCdn` 302。行为契约：
+
+- 正向：`github.com` / `gitcode.com` / `atomgit.com` 的 git smart HTTP clone/fetch（**仅
+  upload-pack 端点**：`GET/HEAD .../info/refs?service=git-upload-pack` 与
+  `POST .../git-upload-pack`）经 squid fallback peer → 同 Pod nginx sidecar → 集群内
+  git-cdn：`github.com` → `git-cdn-service.git-cdn.svc.cluster.local:8000`；
+  `gitcode.com` / `atomgit.com` → `git-cdn-service.git-cdn-gitcode.svc.cluster.local:8000`。
+  响应带 `X-Fallback-Proxy: 1`（nginx 加的），直接 200（不再 302 到 git-cdn，无 Location）；
+  客户端 `Authorization` 原样透传到 git-cdn（git-cdn 再 BasicAuth 透传上游）。
+- 负向：push（`info/refs?service=git-receive-pack` / `POST git-receive-pack`）与 LFS
+  （`POST info/lfs/objects/batch`）不匹配 fallback ACL，直连 origin：响应不得带
+  `X-Fallback-Proxy`，也不得被 302 到 git-cdn；dumb/archive/raw/API 同样不进 sidecar。
+
+触发与自适应：`-f only=git-smart`（或 `only=w9`）。脚本先探测三 host 的 upload-pack：
+任一响应 200 且带 `X-Fallback-Proxy: 1` 才执行；仍是旧 gitCdn 302 或全部 2xx 无 fallback 头
+（非 gitSmart 集群）两 phase 均 `exit 2` → run_timed 记 SKIP、job 绿；三 host 全部非 2xx 且无
+fallback 头判 FAIL。仓库可用 `GIT_SMART_GITHUB_REPO` / `GIT_SMART_GITCODE_REPO` /
+`GIT_SMART_ATOMGIT_REPO` / `GIT_SMART_HOSTS` 覆盖（默认：github 用本仓库
+`ascend-gha-runners/squid-gha-integration-test`；gitcode 与 atomgit 用 `cann/catlass`）。
+
+**A/B/C 正向（`git-smart-paths`）**：
+
+| 检查点 | 判定 |
+|---|---|
+| 三 host `GET .../info/refs?service=git-upload-pack` | 200 + `X-Fallback-Proxy: 1` + **无 Location**（不得是旧 302）+ 响应体含 `# service=git-upload-pack` 与 `refs/`；000/502/503/504 记 WARN（该 host 不可达），其余非 200 判红 |
+| 真实 git 客户端（`GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null` 剥掉 runner 的 insteadOf，URL 原样经代理） | 每 host `git ls-remote --heads` 成功且 `GIT_TRACE_CURL` 收到 `x-fallback-proxy: 1`；`git clone --depth 1 --filter=blob:none --no-checkout` 成功、HEAD 可解析、origin 未被重写、trace 含 `POST /.../git-upload-pack` 且 `x-fallback-proxy: 1` 至少 2 次（GET+POST）、无 `Location: ...git-cdn` |
+| Authorization 透传（job env `TEST_GITHUB_TOKEN: ${{ github.token }}`，token 不落日志） | 同一 github upload-pack URL 带 `Authorization: Basic base64(x-access-token:<github.token>)`：有效 token → 200 + fallback 头 + git 广告；无效 token → **401** + fallback 头（公开仓匿名本应 200，返回 401 证明 Authorization 确实透传到上游而非被丢弃）；另做 `git ls-remote https://x-access-token:<token>@github.com/...` 客户端 smoke（rc=0，不输出 URL/token） |
+
+**D/E 负向/边界（`git-smart-bounds`）**：
+
+| 检查点 | 判定 |
+|---|---|
+| 每 host `GET .../info/refs?service=git-receive-pack`、`POST .../git-receive-pack`、`POST .../info/lfs/objects/batch` | 响应**无** `X-Fallback-Proxy`、**无** Location 命中 `git-cdn`/`.svc.cluster.local`（旧 302 残留即判红）；2xx/4xx 直连结果（匿名 push 401、LFS batch 200 等）计 pass；000/5xx 或非 git-cdn 的 3xx 记 WARN（直连 origin 不可达，不判红）并打印状态码/头证据 |
+| 非 fallback 源不回归：`raw.githubusercontent.com/.../README.md`、`github.com/.../archive/...tar.gz` | 无 `X-Fallback-Proxy`、无 git-cdn Location；200/206 计 pass，其余记 WARN（helper 仍走 gh-proxy，不因 gitSmart 改动被误接入 sidecar） |
+
+预期结果（gy-006，token 注入、三 host 可达）：`git-smart-paths` pass=12 fail=0 warn=0；
+`git-smart-bounds` pass=11 fail=0 warn=0（若 gy-006 直连 github 的 receive-pack/LFS 不可达，
+对应 3 条记 WARN、不判红）。详细日志在 artifact `test-squid-git-smart` 的
+`git-smart-paths.phase.log` / `git-smart-bounds.phase.log`，curl/git trace 证据在
+`git-smart/` 与 `git-smart.log`。
+
+已知覆盖边界：
+
+- 只验证 push（receive-pack）/LFS 直连 origin 的「未走 fallback」契约，不实际执行带凭据的
+  push 或 LFS 对象上传（无写权限/不污染仓库）；
+- Authorization 透传用公开仓的「有效 token 200 vs 无效 token 401」对照证明请求头抵达上游；
+  未使用私有仓做 read 权限正反例（`github.token` 仅覆盖本仓库，且本仓库为 public）；
+- gy-006 的 fallbackProxy 故障注入（主链路失败回退）仍由 chart 单测覆盖，集成层不杀主链路；
+- hk-001 同样启用 gitSmart（含 gitcode），本次只在 gy-006 验证，hk-001 待其模板同步后再跑。
 
 ### tools 组（真实工具链 e2e：no-mirror 移植 + 上游仓库 CI 现状复刻）
 
