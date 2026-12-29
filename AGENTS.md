@@ -158,13 +158,16 @@ NOT-SELECTED，summary 里逐条列出。判定见 `CASES.md` 的 K5 一行：�
 
 ### 7. fallbackProxy 回退代理（test-squid 的 fallback = W8）
 
-gy-006 启用 `squid.fallbackProxy`（ascend-ci-deployment PR #3499 / chart 0.1.46）：
-**只接管四个 input URL**（`download.pytorch.org/whl/cpu`、rust 含 crates、
-`mirror.sjtu.edu.cn` 的 `/pytorch-wheels/` 与 `/pypi-packages/`、
-`mirrors.huaweicloud.com` 的 `/repository/pypi/{simple,packages}/`），响应带
-`X-Fallback-Proxy: 1`；其余源仍走 urlRewrite helper（无该头）。用例 W8 分两段：
-A 客户端路径（200/206 + fallback 头 + 内容/链接归一化 + helper 边界负向）；
-B 上游 tier 可达性（直连或 via-proxy 逐 tier 验证，已知 403/404/连接不可达记 WARN）。
+gy-006 启用 `squid.fallbackProxy`（ascend-ci-deployment PR #3499 / chart 0.1.46，
+revision 171）：默认接管**三个 input URL**（`download.pytorch.org/whl/cpu`、rust 含 crates、
+`mirror.sjtu.edu.cn` 的 `/pytorch-wheels/` 与 `/pypi-packages/`），响应带
+`X-Fallback-Proxy: 1`；第 4 个 input（`mirrors.huaweicloud.com` 的
+`/repository/pypi/{simple,packages}/`）由 `squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled`
+单独控制（默认 false，仅 hk-001 等 4-input 集群开启）。其余源仍走 urlRewrite helper（无该头）。
+用例 W8 分两段：A 客户端路径（200/206 + fallback 头 + 内容/链接归一化 + helper 边界负向；
+A4 按第 4 input 自适探测：4-input 集群断言 header + simple 页 + 真实包，3-input 集群改为
+负向断言直连 200 + 内容 OK + 无 fallback 头并输出 `⏭️` 提示）；B 上游 tier 可达性（直连或
+via-proxy 逐 tier 验证，已知 403/404/连接不可达记 WARN）。
 **非 fallback 集群（rewrite/direct）整阶段 exit 2 SKIP，不会误红。**
 
 ```bash
@@ -252,7 +255,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `squid 并发测试` | 同对象阶梯并发、异对象并发、混合工具并行 |
 | `vllm 通信模拟` | ModelScope/HF 双通道模型下载 + OpenAI API 8 并发 SSE（自带 mock origin） |
 | `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only） |
-| `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：四个 input URL 的客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
+| `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：默认 3 input（+ 4-input 集群的 mirrors.huaweicloud pypi）客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向；A4 按第 4 input 自适探测）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
 | `上游通道健康` | gh-proxy 延迟预算（p50≤5s，A/B 对照）+ read_timeout 数据留档（R17，runner 层 only；Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量） |
 | `镜像构建网络模拟` | vllm-ascend Dockerfile.310p 外网面复刻（R18）：catlass 子模块（gitcode.com pinned commit）+ cmake 第三方压缩包（cann-src-third-party ×5 两遍拉取 sha256 比对）+ clone vllm 大 pack（squid 302 → git-cdn，**无 302 即判红**）+ OBS 静态资产（CANN `.run` Range/HEAD 带 Referer、CI 覆盖率 JSON/tar.gz 魔数、gitleaks ELF 执行、负样本 404） |
 | `no_proxy × CA 注入矩阵` | CA 形态取证（纯 squid CA vs bundle）+ no_proxy 生效性 + 排他/union/追加三语义工具的直连/MITM 双路径矩阵 + 新增直连域（云元数据端点、LLM 统计/API 域，PR #2194）是否真的绕开 squid（R19，独立脚本 no-proxy-ca-test.sh；TLS-FAIL 红、NO_PROXY-MISS 红、OTHER-ERR/SKIP 不判红） |

@@ -10,9 +10,10 @@
 #   concurrency —— 同对象阶梯并发、异对象并发、混合工具并行
 #   parity      —— 透明重写同构校验（no-mirror-test tool-17 全量移植：13 规则
 #                  内容签名 + 负样本 + 回归守卫）
-#   fallback    —— fallbackProxy 回退代理（W8：四个 input URL 的客户端路径
-#                  200/206 + X-Fallback-Proxy: 1 + 内容归一化 + 上游 tier 可达性；
-#                  非 fallback 策略整阶段 SKIP）
+#   fallback    —— fallbackProxy 回退代理（W8：默认 3 input + 4-input 集群的
+#                  mirrors.huaweicloud pypi；客户端路径 200/206 + X-Fallback-Proxy: 1
+#                  + 内容归一化 + 上游 tier 可达性；A4 按探测自适应；非 fallback 策略
+#                  整阶段 SKIP）
 #   upstream    —— 上游通道健康（META R17：gh-proxy 延迟预算（A/B 对照）、
 #                  read_timeout 数据留档；Actions 构件通道已入 NO_PROXY 直连，
 #                  不测不过 squid 的流量）
@@ -352,12 +353,14 @@ jobs:
 
   fallback:
     name: fallbackProxy 回退代理（W8）
-    # ascend-ci-deployment PR #3499 / chart 0.1.46 回归守卫：squid.fallbackProxy 只接管
-    # 四个 input URL（download.pytorch.org/whl/cpu、rust 含 crates、mirror.sjtu
-    # /pytorch-wheels 与 /pypi-packages、mirrors.huaweicloud /repository/pypi/{simple,packages}）。
-    # A 客户端路径：200/206 + X-Fallback-Proxy: 1 + 内容/链接归一化；B 上游 tier 直连
-    # 可达性（已知 403/404/连接不可达记 WARN）。非 fallback 策略脚本 phase 返回 2 →
-    # run_timed 记 SKIP、job 绿，避免 rewrite/direct 集群误红。
+    # ascend-ci-deployment PR #3499 / chart 0.1.46 回归守卫：squid.fallbackProxy 默认
+    # 接管 3 个 input URL（download.pytorch.org/whl/cpu、rust 含 crates、mirror.sjtu
+    # /pytorch-wheels 与 /pypi-packages）；第 4 个 input（mirrors.huaweicloud
+    # /repository/pypi/{simple,packages}）仅 4-input 集群（hk-001 等）开启。A 客户端
+    # 路径：200/206 + X-Fallback-Proxy: 1 + 内容/链接归一化（A4 按第 4 input 自适：
+    # 4-input 正向，3-input 负向直连）；B 上游 tier 直连可达性（已知 403/404/连接不可达
+    # 记 WARN）。非 fallback 策略脚本 phase 返回 2 → run_timed 记 SKIP、job 绿，避免
+    # rewrite/direct 集群误红。
     if: ${{ github.event_name == 'pull_request' || inputs.only == '' || contains(format(',{0},', inputs.only), ',w8,') || contains(format(',{0},', inputs.only), ',fallback,') }}
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-amd64-cpu-2", "gy-006"]' || inputs.runner) }}
     timeout-minutes: 30

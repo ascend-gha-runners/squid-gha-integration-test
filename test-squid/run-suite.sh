@@ -19,9 +19,11 @@
 #                      2026-11-04 gy-006 checkout 事故；独立脚本 repro-gitcdn-unsynced-sha.sh）
 #       apt-byhash  —— apt by-hash 索引长缓存（内容寻址不可变对象，deny 内用
 #                      !by_hash 排除例外；chart 0.1.31 / PR #2746，META R24）
-#       fallback    —— squid.fallbackProxy 回退代理（W8：四个 input URL 的客户端
-#                      路径 200/206 + X-Fallback-Proxy: 1 + 内容归一化 + 上游 tier
-#                      可达性；非 fallback 策略整阶段 SKIP）
+#       fallback    —— squid.fallbackProxy 回退代理（W8：默认 3 input（PyTorch /
+#                      rust 含 crates / mirror.sjtu），hk-001 等 4-input 集群另有
+#                      mirrors.huaweicloud pypi；客户端路径 200/206 + X-Fallback-Proxy: 1
+#                      + 内容归一化 + 上游 tier 可达性；A4 按探测自适应；非 fallback
+#                      策略整阶段 SKIP）
 #
 # 用法：
 #   bash test-squid/run-suite.sh --mode function
@@ -948,19 +950,25 @@ rewrite-parity() {
 # =============================================================================
 # fallback 组（squid.fallbackProxy 回退代理，W8）
 #
-# 被验证系统：ascend-ci-deployment PR #3499（chart 0.1.46，gy-006 revision 166）。
-# 只接管四个 input URL（rust 含 crates），其余源仍走 urlRewrite helper（无 fallback）：
+# 被验证系统：ascend-ci-deployment PR #3499（chart 0.1.46；gy-006 revision 171）。
+# 默认 3 input（国内集群，gy-006 等）进同 Pod nginx sidecar（X-Fallback-Proxy: 1）：
 #   1) download.pytorch.org/whl/cpu；2) rust（static.rust-lang.org / sh.rustup.rs /
 #      index.crates.io / static.crates.io）；3) mirror.sjtu.edu.cn 的 /pytorch-wheels/
-#      与 /pypi-packages/；4) mirrors.huaweicloud.com 的 /repository/pypi/{simple,packages}/。
+#      与 /pypi-packages/。
+# 第 4 input（mirrors.huaweicloud.com 的 /repository/pypi/{simple,packages}/）由
+#   squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled 单独控制（默认 false，仅 hk-001
+#   等 4-input 集群开启）；其余源仍走 urlRewrite helper（无 fallback）。
 # 判定分两层：
 #   A. 客户端路径（经 squid → fallback sidecar）：200/206 + X-Fallback-Proxy: 1 +
-#      内容/链接归一化；负向（helper 边界/非路径）无 fallback 头。
+#      内容/链接归一化；负向（helper 边界/非路径）无 fallback 头。A4 用 cache-buster
+#      探测第 4 input：4-input 走正向（header + simple 页 + 真实包），3-input 走负向
+#      （200 + 内容 OK + 无 fallback 头，不做 packages 解析）。
 #   B. 上游 tier 可达性：绕 squid 直连（--noproxy '*'）验证 fallback 链每级 URL
 #      真实可用；连接不可达/已知现状 403/404 记 WARN，异常业务码/内容判红。
 #      注：runner 侧无故障注入机制（不改集群配置），tier 强杀由 chart 单测 +
 #      本地强制失败注入覆盖；集成层覆盖全部客户端路径 + 全部 tier 可达性。
-# 策略自适应：非 fallback 集群（rewrite/direct）整阶段 exit 2 SKIP，避免误红。
+# 策略自适应：非 fallback 集群（rewrite/direct）整阶段 exit 2 SKIP，避免误红；
+#   fallback 集群内 A4 再按第 4 input 是否启用（3-input / 4-input）自适应。
 # =============================================================================
 
 F_PASS=0; F_FAIL=0; F_WARN=0
@@ -1214,7 +1222,7 @@ fb_require_fallback() {
         return 0
     fi
     echo "⏭️ 当前集群不是 fallback 策略（最近探测 $FB_POLICY_URL GET=$FB_POLICY_CODE，无 X-Fallback-Proxy: 1）"
-    echo "   本用例只在启用 squid.fallbackProxy 的集群执行（gy-006 chart 0.1.46）；rewrite/direct 集群整阶段 SKIP（exit 2）"
+    echo "   本用例只在启用 squid.fallbackProxy 的集群执行（gy-006 等 3-input / hk-001 4-input，chart 0.1.46）；rewrite/direct 集群整阶段 SKIP（exit 2）"
     return 2
 }
 
@@ -1319,16 +1327,37 @@ fallback-paths() {
     fi
 
     echo "--- A4. mirrors.huaweicloud.com 输入：/repository/pypi/simple/requests/ 与真实包 ---"
-    if fb_get hw-simple-requests "https://mirrors.huaweicloud.com/repository/pypi/simple/requests/" 200 'href="[.][.]/[.][.]/packages/' ''; then
-        FB_HW_PKG_PATH=$(fb_parse_hw_pkg_path "$FB_DIR/hw-simple-requests.body")
-        if [ -n "$FB_HW_PKG_PATH" ]; then
-            echo "  → 从 simple 页解析真实包路径: $FB_HW_PKG_PATH"
-            local hw_magic
-            hw_magic=$(fb_magic_for "$FB_HW_PKG_PATH")
-            fb_range hw-simple-package "https://mirrors.huaweicloud.com/repository/pypi/$FB_HW_PKG_PATH" 206 "$hw_magic" || true
-        else
-            echo "✗ hw-simple-requests 未解析出 ../../packages/ 链接"; F_FAIL=$((F_FAIL+1))
+    # 第 4 input 自适探测：默认关闭（3-input 国内集群：gy-006 等），仅 hk-001 等启用
+    # mirrorsHuaweicloudPypi 的 4-input 集群接管。用时间戳 query（cache-buster）+
+    # Cache-Control: no-cache 强制 MISS，避免 3-input 时期缓存的直连响应（无 fallback 头）
+    # 误判 4-input。
+    local hw_probe_stamp hw_probe_url hw_probe_code hw_probe_fbh hw_check_url
+    hw_probe_stamp=$(date +%s)
+    hw_probe_url="https://mirrors.huaweicloud.com/repository/pypi/simple/requests/?fb_input_probe=$hw_probe_stamp"
+    hw_probe_code=$(fb_fetch "$FB_DIR/hw-input-probe.hdr" "$FB_DIR/hw-input-probe.body" "$hw_probe_url" 0 1)
+    hw_probe_fbh=$(fb_hdr_fallback "$FB_DIR/hw-input-probe.hdr")
+    if [ "$hw_probe_code" != "200" ]; then
+        echo "✗ hw-input-probe GET=$hw_probe_code 期望=200 fb=$hw_probe_fbh（无法判定第 4 input 是否启用）url=$hw_probe_url"
+        F_FAIL=$((F_FAIL+1))
+    elif fb_hdr_has_fallback "$FB_DIR/hw-input-probe.hdr"; then
+        echo "  → 第 4 input 探测：已启用（4-input 集群，cache-buster GET=200，X-Fallback-Proxy: $hw_probe_fbh）"
+        hw_check_url="https://mirrors.huaweicloud.com/repository/pypi/simple/requests/?fb_input_check=$hw_probe_stamp"
+        if fb_get hw-simple-requests "$hw_check_url" 200 'href="[.][.]/[.][.]/packages/' ''; then
+            FB_HW_PKG_PATH=$(fb_parse_hw_pkg_path "$FB_DIR/hw-simple-requests.body")
+            if [ -n "$FB_HW_PKG_PATH" ]; then
+                echo "  → 从 simple 页解析真实包路径: $FB_HW_PKG_PATH"
+                local hw_magic
+                hw_magic=$(fb_magic_for "$FB_HW_PKG_PATH")
+                fb_range hw-simple-package "https://mirrors.huaweicloud.com/repository/pypi/$FB_HW_PKG_PATH" 206 "$hw_magic" || true
+            else
+                echo "✗ hw-simple-requests 未解析出 ../../packages/ 链接"; F_FAIL=$((F_FAIL+1))
+            fi
         fi
+    else
+        echo "⏭️ A4 第 4 input 未启用（3-input 集群）：hw-simple 直连 200 且无 X-Fallback-Proxy"
+        hw_check_url="https://mirrors.huaweicloud.com/repository/pypi/simple/requests/?fb_input_direct=$hw_probe_stamp"
+        fb_get hw-simple-requests "$hw_check_url" 200 'href="[.][.]/[.][.]/packages/' '' 0 || true
+        echo "  → 跳过 ../../packages/ 与真实包断言（仅 4-input 集群验证；B4 pypi tier 仍直连 repo.huaweicloud 覆盖）"
     fi
 
     echo "--- A5. helper 边界负向（无 X-Fallback-Proxy）---"
@@ -1445,6 +1474,8 @@ fallback-tiers() {
         echo "⚠️ tier crates download/canonical 跳过（未解析出 serde 版本）"; F_WARN=$((F_WARN+1))
     fi
 
+    # 注：B4 的 pypi simple/packages tier 直连 repo.huaweicloud 等上游，验证回退链与官方源
+    # 可达性，与第 4 input 是否启用无关（3-input 集群下 hw-simple-requests.body 仍由 A4 直连取得）。
     echo "--- B4. pypi tier：simple（repo/USTC/NJU/官方）与 packages（repo/NJU/files.pythonhosted/USTC 已知 403）---"
     fb_tier pypi-repo-simple "https://repo.huaweicloud.com/repository/pypi/simple/requests/" 0 "200" "" 'href="[.][.]/[.][.]/packages/' "" 1 "repo.huaweicloud simple"
     fb_tier pypi-ustc-simple "https://mirrors.ustc.edu.cn/pypi/simple/requests/" 0 "200" "" 'href="[.][.]/[.][.]/packages/' "" 1 "USTC simple"
@@ -2609,14 +2640,15 @@ elif [ "$MODE" = "parity" ]; then
     run_timed rewrite-parity "$LAYER" rewrite-parity
 elif [ "$MODE" = "fallback" ]; then
     # W8：squid.fallbackProxy（ascend-ci-deployment PR #3499，chart 0.1.46）
-    # 仅四个 input URL 进同 Pod nginx sidecar（X-Fallback-Proxy: 1）：
+    # 默认 3 input 进同 Pod nginx sidecar（X-Fallback-Proxy: 1）：
     #   1) download.pytorch.org/whl/cpu；2) rust（static.rust-lang.org /
     #   sh.rustup.rs / index.crates.io / static.crates.io）；3) mirror.sjtu.edu.cn
     #   的 /pytorch-wheels/ 与 /pypi-packages/；4) mirrors.huaweicloud.com 的
-    #   /repository/pypi/{simple,packages}/。
-    # A 客户端路径（200/206 + fallback 头 + 内容归一化）在 fallback-paths；
-    # B 每条上游 tier 可达性在 fallback-tiers。非 fallback 策略两 phase 均 exit 2
-    # → run_timed 记 SKIP（不判红），避免 rewrite/direct 集群误红。
+    #   /repository/pypi/{simple,packages}/ 仅 4-input 集群（hk-001 等，
+    #   fallbackProxy.mirrorsHuaweicloudPypi.enabled=true）启用。
+    # A 客户端路径（200/206 + fallback 头 + 内容归一化；A4 按第 4 input 自适）在
+    # fallback-paths；B 每条上游 tier 可达性在 fallback-tiers。非 fallback 策略两 phase
+    # 均 exit 2 → run_timed 记 SKIP（不判红），避免 rewrite/direct 集群误红。
     run_timed env-snapshot      "$LAYER" env-snapshot
     run_timed meta-trace        "$LAYER" meta-trace
     run_timed fallback-paths    "$LAYER" fallback-paths

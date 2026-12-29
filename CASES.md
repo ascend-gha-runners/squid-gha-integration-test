@@ -83,7 +83,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | W3 | no_proxy × CA 注入矩阵（排他/union/追加、直连域绕行） | `run-suite.sh --mode cabundle` | test-squid / cabundle、container-cabundle（W3-c） | 默认（`bundle_fix`、`np_strict`） | TLS-FAIL / NO_PROXY-MISS 判红 |
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
-| W8 | squid.fallbackProxy 四个 input URL 是否全路径回退成功（客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；非 fallback 策略整阶段 SKIP |
+| W8 | squid.fallbackProxy 回退 input URL 是否全路径回退成功（默认 3 input；hk-001 等 4-input 集群另含 mirrors.huaweicloud pypi；客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；A4 按第 4 input 探测自适应（4-input 正向 header+真实包，3-input 负向直连 200 无头）；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；非 fallback 策略整阶段 SKIP |
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP；`tool-hf` 失败亦记 SKIP，见 tools 组） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
@@ -229,16 +229,20 @@ gy-006 的 squid 启用 `url_rewrite_program`：客户端零镜像配置，官�
 ### fallback 组（squid.fallbackProxy 回退代理，W8）
 
 被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3499 （chart 0.1.46，
-gy-006 revision 166）。`squid.fallbackProxy` **只接管四个 input URL**（rust 含 crates），
-其余源仍走 urlRewrite helper（无 fallback）：
+gy-006 revision 171）。`squid.fallbackProxy` 默认接管**三个 input URL**（国内集群 gy-006 等，
+rust 含 crates）；第 4 个 input 由 `squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled`
+单独控制（默认 false，仅 hk-001 等 4-input 集群开启）。其余源仍走 urlRewrite helper（无 fallback）：
 
 1. `https://download.pytorch.org/whl/cpu`（索引、canonical wheel、`/pytorch-wheels/`、依赖页 `/pypi-packages/`）；
 2. rust（含 crates）：`static.rust-lang.org`、`sh.rustup.rs`、`index.crates.io`、`static.crates.io`；
 3. `https://mirror.sjtu.edu.cn` 的 `/pytorch-wheels/` 与 `/pypi-packages/`（域名 AND 路径 ACL）；
-4. `https://mirrors.huaweicloud.com` 的 `/repository/pypi/simple/` 与 `/repository/pypi/packages/`。
+4. （可选，4-input 集群）`https://mirrors.huaweicloud.com` 的 `/repository/pypi/simple/` 与 `/repository/pypi/packages/`。
 
 策略自适应：脚本用 `X-Fallback-Proxy: 1` 识别 fallback 策略（cache-buster 探测，避免旧缓存
-干扰）；rewrite / direct 集群两个 phase 直接 `exit 2` → run_timed 记 SKIP、job 绿。
+干扰）；rewrite / direct 集群两个 phase 直接 `exit 2` → run_timed 记 SKIP、job 绿。fallback
+集群内 A4 再按第 4 input 是否启用自适应：用时间戳 query（cache-buster）+ `Cache-Control: no-cache`
+探测 `mirrors.huaweicloud.com/repository/pypi/simple/requests/`，带 fallback 头即 4-input
+（正向断言），否则按 3-input 处理（负向断言，不判红）。
 
 **A. 客户端路径**（`fallback-paths`，经 squid → fallback sidecar；`curl -sS` 不加 `-L`）：
 
@@ -252,8 +256,11 @@ gy-006 revision 166）。`squid.fallbackProxy` **只接管四个 input URL**（r
 | rust：manifest 解析出的 dist tarball；`/rustup/dist/x86_64-unknown-linux-gnu/rustup-init` | Range 0-10 → 206 + fallback 头 + gzip / ELF 魔数；`rustup-init` 不断言版本/大小（华为云可能旧版） |
 | `sh.rustup.rs` | 200 + fallback 头 + 内容含 `rustup-init` |
 | crates：`index.crates.io/config.json`、`/se/rd/serde`、`/crates/serde/<ver>/download`、canonical `/crates/serde/serde-<ver>.crate` | config.json `dl == https://static.crates.io/crates`；sparse index 含 `"vers"`；版本取最新非 yank；两个对象 Range 0-10 → 206 + fallback 头 + gzip 魔数 |
-| mirrors.huaweicloud 输入：`/repository/pypi/simple/requests/` + 解析出的 `../../packages/...` 真实包 | 200 + fallback 头；包 Range 0-10 → 206 + fallback 头 + 对应魔数（tar.gz gzip / zip） |
+| mirrors.huaweicloud 输入（4-input 集群；cache-buster 探测带 fallback 头）：`/repository/pypi/simple/requests/` + 解析出的 `../../packages/...` 真实包 | 200 + fallback 头；包 Range 0-10 → 206 + fallback 头 + 对应魔数（tar.gz gzip / zip） |
+| mirrors.huaweicloud 输入（3-input 集群；探测无 fallback 头）：`/repository/pypi/simple/requests/` | 负向断言：直连 200 + 内容含 `../../packages/` + **无** `X-Fallback-Proxy`；不解析 packages；日志输出 `⏭️ A4 第 4 input 未启用（3-input 集群）…` 并计入 pass |
 | 负向（helper 边界）：`pypi.org/simple/requests/`、`registry.npmjs.org/lodash`、`repo.openeuler.org/.../repomd.xml`、`mirrors.huaweicloud.com/openeuler/.../repomd.xml`、`mirror.sjtu.edu.cn/` | 200 且**无** `X-Fallback-Proxy`；pypi 页还须为 helper 镜像形态 `../../packages/` 且无 `files.pythonhosted.org` |
+
+A 阶段条数：4-input 集群 `pass=29`；3-input 集群 `pass=28`（A4 只记 1 条负向直连断言）。
 
 缓存规避：可变索引（simple / config.json / manifest / PyTorch index 页）带
 `Cache-Control: no-cache` 复验；对象用 Range 0-10；canonical wheel 与 crates 版本分别从
@@ -266,6 +273,10 @@ gy-006 revision 166）。`squid.fallbackProxy` **只接管四个 input URL**（r
 不可达时，对未被 fallback/helper 改写的 tier 允许改用经 squid 代理并标注 `via-proxy`。
 连接不可达、已知现状（USTC rust dist tarball 403、USTC `/pypi/packages/` 403、
 DPO `/pypi-packages/` 403/404）记 WARN；预期 200/206 却返回异常业务码/内容才判红。
+
+注：pypi simple/packages tier 直连 `repo.huaweicloud.com` 等上游，验证回退链与官方源可达性，
+与第 4 input 是否启用无关；3-input 集群下 `hw-simple-requests.body` 仍由 A4 直连取得并供
+`FB_HW_PKG_PATH` 解析。
 
 - PyTorch：mirror index/wheel（302→ftp）、ftp index/torch/wheel（301→s3）、s3 wheel（206）、
   DPO index/包页/wheel（200/206）、`files.pythonhosted.org/packages/...`（206）；
