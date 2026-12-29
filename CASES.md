@@ -84,7 +84,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
 | W8 | squid.fallbackProxy 回退 input URL 是否全路径回退成功（fallback 输入 = PyTorch `/whl/cpu`、`/pytorch-wheels/`、`/pypi-packages/` 与 mirror.sjtu；hk-001 等 4-input 集群另含 mirrors.huaweicloud pypi；**rust/crates 不在 fallback**，2026-12-29 移除；客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；A4 按第 4 input 探测自适应（4-input 正向 header+真实包，3-input 负向直连 200 无头）；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；rust/crates tier 仅作上游直连可达性参考；非 fallback 策略整阶段 SKIP |
-| W9 | squid.fallbackProxy.gitSmart 是否把 github/gitcode/atomgit 的 git smart clone/fetch（upload-pack）经 fallback peer → nginx → git-cdn 透传 Authorization，且不再 302、push/LFS 仍直连 origin；并实测 GitCode 带凭据 push/LFS 写链路 | `run-suite.sh --mode git-smart`（phase `git-smart-paths` / `git-smart-bounds` / `git-smart-write`） | test-squid / git-smart | 默认（单跑 `only=w9` / `only=git-smart`；写操作另需 `git_smart_write=1` + secret `CQ_GITCODE_TOKEN`，PR 事件恒 0） | 正向：三 host upload-pack GET 200 + `X-Fallback-Proxy: 1` + 无 Location + git 广告；真实 runner gitconfig（运行时移除三 host→git-cdn insteadOf）下 git ls-remote/浅克隆成功且 trace 命中 fallback；github.token 有效 200 / 无效 401；负向：receive-pack/LFS 无 fallback 头、无 git-cdn Location（直连异常记 WARN）；写操作：临时仓带凭据 push/LFS 上传/回读/分支删除/仓库清理；非 gitSmart 集群 SKIP |
+| W9 | squid.fallbackProxy.gitSmart 是否把 github/gitcode/atomgit 的 git smart clone/fetch（upload-pack）经 fallback peer → nginx → git-cdn 透传 Authorization，且不再 302、push/LFS 仍直连 origin；并实测 GitCode 带凭据 push/LFS 写链路 | `run-suite.sh --mode git-smart`（phase `git-smart-paths` / `git-smart-bounds` / `git-smart-write`） | test-squid / git-smart | 默认（单跑 `only=w9` / `only=git-smart`；写操作仅 workflow_dispatch 启用 + secret `CQ_GITCODE_TOKEN`，PR 事件恒 0） | 正向：三 host upload-pack GET 200 + `X-Fallback-Proxy: 1` + 无 Location + git 广告；真实 runner gitconfig（运行时移除三 host→git-cdn insteadOf）下 git ls-remote/浅克隆成功且 trace 命中 fallback；github.token 有效 200 / 无效 401；负向：receive-pack/LFS 无 fallback 头、无 git-cdn Location（直连异常记 WARN）；写操作：临时仓带凭据 push/LFS 上传/回读/分支删除/仓库清理；非 gitSmart 集群 SKIP |
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP；`tool-hf` 失败亦记 SKIP，见 tools 组） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
@@ -332,8 +332,9 @@ DPO `/pypi-packages/` 403）。
 fallback 头判 FAIL。仓库可用 `GIT_SMART_GITHUB_REPO` / `GIT_SMART_GITCODE_REPO` /
 `GIT_SMART_ATOMGIT_REPO` / `GIT_SMART_HOSTS` 覆盖（默认：github 用本仓库
 `ascend-gha-runners/squid-gha-integration-test`；gitcode 与 atomgit 用 `cann/catlass`）。
-写操作 `git-smart-write` 另需 workflow 输入 `git_smart_write=1`（workflow_dispatch 默认 1，PR
-事件恒 0）与 repository secret `CQ_GITCODE_TOKEN`（仅经 env 传入，不落日志/artifact）；缺失记 SKIP。
+写操作 `git-smart-write` 仅在 workflow_dispatch 开启（`GIT_SMART_WRITE=1`；PR 事件恒 0；不新增
+dispatch input，workflow_dispatch 输入已达 25 个上限），并需 repository secret `CQ_GITCODE_TOKEN`
+（仅经 env 传入，不落日志/artifact）；缺失记 SKIP。
 
 curl 探头统一带 `User-Agent: git/2.43.0`：git-cdn 的 `redirect_browsers()` 对不含 `git` 的 UA
 返回 308 跳回上游（gy-006 实测 curl 默认 UA 下三 host 均 308 + `X-Fallback-Proxy: 1`，
@@ -367,7 +368,7 @@ git 的 phase（`git-smart-paths` / `git-smart-write`）开头调用 `gs_prepare
 | 每 host `GET .../info/refs?service=git-receive-pack`、`POST .../git-receive-pack`、`POST .../info/lfs/objects/batch` | 响应**无** `X-Fallback-Proxy`、**无** Location 命中 `git-cdn`/`.svc.cluster.local`（旧 302 残留即判红）；2xx/4xx 直连结果（匿名 push 401、LFS batch 200 等）计 pass；000/5xx 或非 git-cdn 的 3xx 记 WARN（直连 origin 不可达，不判红）并打印状态码/头证据 |
 | 非 fallback 源不回归：`raw.githubusercontent.com/.../README.md`、`github.com/.../archive/...tar.gz` | 无 `X-Fallback-Proxy`、无 git-cdn Location；200/206 计 pass，其余记 WARN（helper 仍走 gh-proxy，不因 gitSmart 改动被误接入 sidecar） |
 
-**F–M GitCode 带凭据写操作（`git-smart-write`，opt-in：`git_smart_write=1` + secret `CQ_GITCODE_TOKEN`）**：
+**F–M GitCode 带凭据写操作（`git-smart-write`，仅 workflow_dispatch：`GIT_SMART_WRITE=1` + secret `CQ_GITCODE_TOKEN`）**：
 
 | 检查点 | 判定 |
 |---|---|
