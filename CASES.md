@@ -353,11 +353,19 @@ Location 指向上游而非 git-cdn；非 gitSmart 旧配置下仍为 302→git-
 | 每 host `GET .../info/refs?service=git-receive-pack`、`POST .../git-receive-pack`、`POST .../info/lfs/objects/batch` | 响应**无** `X-Fallback-Proxy`、**无** Location 命中 `git-cdn`/`.svc.cluster.local`（旧 302 残留即判红）；2xx/4xx 直连结果（匿名 push 401、LFS batch 200 等）计 pass；000/5xx 或非 git-cdn 的 3xx 记 WARN（直连 origin 不可达，不判红）并打印状态码/头证据 |
 | 非 fallback 源不回归：`raw.githubusercontent.com/.../README.md`、`github.com/.../archive/...tar.gz` | 无 `X-Fallback-Proxy`、无 git-cdn Location；200/206 计 pass，其余记 WARN（helper 仍走 gh-proxy，不因 gitSmart 改动被误接入 sidecar） |
 
-预期结果（gy-006，token 注入、三 host 可达）：`git-smart-paths` pass=12 fail=0 warn=0；
-`git-smart-bounds` pass=11 fail=0 warn=0（若 gy-006 直连 github 的 receive-pack/LFS 不可达，
-对应 3 条记 WARN、不判红）。详细日志在 artifact `test-squid-git-smart` 的
-`git-smart-paths.phase.log` / `git-smart-bounds.phase.log`，curl/git trace 证据在
-`git-smart/` 与 `git-smart.log`。
+gy-006 实测（chart 0.1.48 rev 172，run 52530064799，head b5ddf2f）：`git-smart-paths`
+pass=12 fail=0 warn=0；`git-smart-bounds` pass=10 fail=0 warn=1 —— github
+`info/refs?service=git-receive-pack` 直连 origin 超时（curl 2×45s，HTTP 000）记 WARN；
+同 host `POST git-receive-pack` 401、LFS batch 403、gitcode/atomgit receive-pack 401、
+LFS batch 200 均直连成功；raw 206 / archive 200 非回归。若某 host 直连不可达，相应项记
+WARN、不判红（bounds 11 条中 10 pass + 1 WARN 属预期容忍）。详细日志在 artifact
+`test-squid-git-smart` 的 `git-smart-paths.phase.log` / `git-smart-bounds.phase.log`，
+curl/git trace 证据在 `git-smart/` 与 `git-smart.log`。
+
+实测记录：预升级（chart 0.1.46 rev 171）run 52529247557 正确识别旧 gitCdn 302 并两 phase
+SKIP；升级后首次 run 52529626402 三 host 均 308 + `X-Fallback-Proxy: 1`（git-cdn
+`redirect_browsers()` 对不带 git 的 curl 默认 UA 返回 308），据此为 curl 探头补
+`User-Agent: git/2.43.0` 后 run 52530064799 通过。
 
 已知覆盖边界：
 
