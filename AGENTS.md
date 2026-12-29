@@ -26,7 +26,7 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `runner` | `["linux-amd64-cpu-2", "gy-006"]` | runner 标签，**JSON 数组字符串**。数组内多标签是 AND 关系（必须全命中）。⚠️ 不要写成逗号字符串——表达式里的逗号串不会拆成多标签，job 会永久 queued |
-| `only` | 空 | 只跑指定用例：逗号分隔的编号（`k5`、`w8`）或 job id（`lfs-storeid`、`fallback`），如 `only=k5,p7`；空 = 全跑，PR 事件恒全跑。台账与编号见 `CASES.md`。容器层 job 的 needs 链不变，只选容器层编号时要把依赖编号一起写上（`only=p1,p1-c`） |
+| `only` | 空 | 只跑指定用例：逗号分隔的编号（`k5`、`w8`、`w10`）或 job id（`lfs-storeid`、`fallback`、`hw-install`），如 `only=k5,p7`；空 = 全跑，PR 事件恒全跑。台账与编号见 `CASES.md`。容器层 job 的 needs 链不变，只选容器层编号时要把依赖编号一起写上（`only=p1,p1-c`） |
 | `ladder` | `1 4 8 16` | 同对象并发的阶梯并发度 |
 | `heavy` | `0` | `1` = 启用 ~146MB 大载荷场景（耗时长，日常不用开） |
 | `np_strict` | `0` | `1` = 新增直连域（云元数据端点 + LLM 统计/API 域）必须全部命中 NO_PROXY，用于 gy-006 cpu-2 配置落地验证；默认宽松（未纳入本批的 runner set 记 SKIP） |
@@ -184,6 +184,34 @@ gh workflow run test-squid.yaml --ref main -f only=w8 \
 `test-squid-fallback` 的 `fallback-paths.phase.log` / `fallback-tiers.phase.log`。
 runner 侧无故障注入机制（不改集群配置），tier 强杀由 chart 单测 + 本地强制失败注入覆盖。
 
+### 8. mirrors.huaweicloud pypi 安装（test-squid 的 hw-install = W10，hk-001 4-input）
+
+仅 4-input 集群（当前 hk-001，chart 0.1.46 / `squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled=true`，
+`profile=hk` official-first）可跑：squid 第 4 个 input 接管 `mirrors.huaweicloud.com` 的
+`/repository/pypi/{simple,packages}/`，回退链 simple `repo.huaweicloud → pypi.org → USTC → NJU`、
+packages `repo.huaweicloud → files.pythonhosted → NJU`。用例做 cache-buster 自适应探测：
+无 `X-Fallback-Proxy: 1`（gy-006 等 3-input 集群）→ 明确 SKIP（exit 2，不判红）；4-input 才
+继续 simple 页 + `../../packages/`、真实包对象 200/206 + fallback 头 + sha256 == href `#sha256=`、
+临时 venv 真实 `pip install requests==<ver>` + import/版本校验；可选「华为云 simple 404 →
+pypi.org」回退链验证（找不到记 WARN）。
+
+```bash
+# 在 hk-001 上只跑 W10（只有 hw-install + summary 两个 job；hk-001 maxRunners=1，可能排队）
+gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
+  --ref main -f 'runner=["linux-amd64-cpu-2","hk-001"]' -f only=hw-install
+
+# 编号别名等价
+gh workflow run test-squid.yaml --ref main \
+  -f 'runner=["linux-amd64-cpu-2","hk-001"]' -f only=w10
+
+# 3-input 集群（gy-006）验证 SKIP 不判红（job 绿、timings 记 SKIP）
+gh workflow run test-squid.yaml --ref main -f only=hw-install
+```
+
+本 job 仅 `workflow_dispatch` 且 `only` 含 `w10`/`hw-install` 时运行，PR 事件不跑。
+判定见 `CASES.md` 的 W10 一行与 `hw-install 组` 小节；日志在 artifact
+`test-squid-hw-install` 的 `hw-install.phase.log` / `hw-install.log` 与 `hw-install/`。
+
 ## 二、前置条件（缺一不可）
 
 1. **runner 注入 squid**：目标 runner set 的 pod 模板必须已注入
@@ -256,6 +284,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `vllm 通信模拟` | ModelScope/HF 双通道模型下载 + OpenAI API 8 并发 SSE（自带 mock origin） |
 | `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only） |
 | `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：默认 3 input（+ 4-input 集群的 mirrors.huaweicloud pypi）客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向；A4 按第 4 input 自适探测）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
+| `mirrors.huaweicloud pypi 安装` | W10（PR #3499 / chart 0.1.46，仅 4-input 集群 hk-001）：第 4 个 input `mirrors.huaweicloud.com/repository/pypi/{simple,packages}/` 经 squid fallback peer → nginx sidecar；cache-buster 自适应探测无 `X-Fallback-Proxy: 1` → SKIP（exit 2）；4-input 断言 simple 页 + `../../packages/`、真实包对象 200/206 + fallback 头 + sha256 == `#sha256=`、临时 venv 真实 `pip install requests==<ver>` + import/版本；可选「华为云 simple 404 → pypi.org」回退链（WARN）；仅 `workflow_dispatch` 且 `only` 含 `w10`/`hw-install` 时运行（PR 事件不跑） |
 | `上游通道健康` | gh-proxy 延迟预算（p50≤5s，A/B 对照）+ read_timeout 数据留档（R17，runner 层 only；Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量） |
 | `镜像构建网络模拟` | vllm-ascend Dockerfile.310p 外网面复刻（R18）：catlass 子模块（gitcode.com pinned commit）+ cmake 第三方压缩包（cann-src-third-party ×5 两遍拉取 sha256 比对）+ clone vllm 大 pack（squid 302 → git-cdn，**无 302 即判红**）+ OBS 静态资产（CANN `.run` Range/HEAD 带 Referer、CI 覆盖率 JSON/tar.gz 魔数、gitleaks ELF 执行、负样本 404） |
 | `no_proxy × CA 注入矩阵` | CA 形态取证（纯 squid CA vs bundle）+ no_proxy 生效性 + 排他/union/追加三语义工具的直连/MITM 双路径矩阵 + 新增直连域（云元数据端点、LLM 统计/API 域，PR #2194）是否真的绕开 squid（R19，独立脚本 no-proxy-ca-test.sh；TLS-FAIL 红、NO_PROXY-MISS 红、OTHER-ERR/SKIP 不判红） |
