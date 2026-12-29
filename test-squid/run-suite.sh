@@ -2084,8 +2084,10 @@ gs_gc_call() {  # <method> <path> [json]：响应写 $GS_WRITE_WORK/gc.json，st
     local out="$GS_WRITE_WORK/gc.json" err="$GS_WRITE_WORK/gc.err"
     case "${GS_GC_MODE:-}" in
         token)  auth=(-H "Authorization: token $GS_GC_TOKEN") ;;
+        private-token) auth=(-H "PRIVATE-TOKEN: $GS_GC_TOKEN") ;;
         bearer) auth=(-H "Authorization: Bearer $GS_GC_TOKEN") ;;
         query)  case "$url" in *\?*) url="$url&access_token=$GS_GC_TOKEN" ;; *) url="$url?access_token=$GS_GC_TOKEN" ;; esac ;;
+        private-query) case "$url" in *\?*) url="$url&private_token=$GS_GC_TOKEN" ;; *) url="$url?private_token=$GS_GC_TOKEN" ;; esac ;;
     esac
     if [ -n "$body" ]; then
         curl -sS --max-time 60 -X "$m" "${auth[@]}" -H 'Content-Type: application/json' -d "$body" \
@@ -2093,6 +2095,23 @@ gs_gc_call() {  # <method> <path> [json]：响应写 $GS_WRITE_WORK/gc.json，st
     else
         curl -sS --max-time 60 -X "$m" "${auth[@]}" -o "$out" -w '%{http_code}' "$url" 2>"$err"
     fi
+}
+
+gs_gc_errmsg() {  # 从当前 gc.json 取 error_message/message（脱敏 token；用于诊断 401/403）
+    python3 - "$GS_WRITE_WORK/gc.json" "${GITCODE_TOKEN:-}" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8", errors="ignore"))
+except Exception:
+    sys.exit(0)
+if not isinstance(d, dict):
+    sys.exit(0)
+msg = d.get("error_message") or d.get("message") or ""
+tok = sys.argv[2] if len(sys.argv) > 2 else ""
+if tok and tok in str(msg):
+    msg = str(msg).replace(tok, "<redacted>")
+print(str(msg)[:200])
+PY
 }
 
 gs_write_cleanup() {
@@ -2288,7 +2307,7 @@ git-smart-write() {
     trap 'gs_write_cleanup; exit 130' INT TERM
 
     echo "--- F. GitCode API 认证与临时仓库准备 ---"
-    for mode in token bearer query; do
+    for mode in token private-token bearer query private-query; do
         GS_GC_MODE="$mode"
         code=$(gs_gc_call GET /user); [ -n "$code" ] || code=000
         login=$(gs_gc_field login)
@@ -2297,11 +2316,12 @@ git-smart-write() {
             echo "ℹ️ GitCode API 凭据可用：mode=$mode user=$login"
             break
         fi
-        echo "  - API 凭据探测 mode=$mode → HTTP $code"
+        emsg=$(gs_gc_errmsg)
+        echo "  - API 凭据探测 mode=$mode → HTTP $code${emsg:+（$emsg）}"
         login=""
     done
     if [ -z "${GS_GC_LOGIN:-}" ]; then
-        echo "⚠️ CQ_GITCODE_TOKEN 不被 GitCode API 接受（token/bearer/query 均失败）——SKIP（未执行写操作）"
+        echo "⚠️ CQ_GITCODE_TOKEN 不被 GitCode API 接受（token/PRIVATE-TOKEN/bearer/query/private_token 均失败）——SKIP（未执行写操作）"
         GS_WARN=$((GS_WARN+1)); gs_write_cleanup; return 2
     fi
 
