@@ -26,7 +26,7 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `runner` | `["linux-amd64-cpu-2", "gy-006"]` | runner 标签，**JSON 数组字符串**。数组内多标签是 AND 关系（必须全命中）。⚠️ 不要写成逗号字符串——表达式里的逗号串不会拆成多标签，job 会永久 queued |
-| `only` | 空 | 只跑指定用例：逗号分隔的编号（`k5`）或 job id（`lfs-storeid`），如 `only=k5,p7`；空 = 全跑，PR 事件恒全跑。台账与编号见 `CASES.md`。容器层 job 的 needs 链不变，只选容器层编号时要把依赖编号一起写上（`only=p1,p1-c`） |
+| `only` | 空 | 只跑指定用例：逗号分隔的编号（`k5`、`w8`）或 job id（`lfs-storeid`、`fallback`），如 `only=k5,p7`；空 = 全跑，PR 事件恒全跑。台账与编号见 `CASES.md`。容器层 job 的 needs 链不变，只选容器层编号时要把依赖编号一起写上（`only=p1,p1-c`） |
 | `ladder` | `1 4 8 16` | 同对象并发的阶梯并发度 |
 | `heavy` | `0` | `1` = 启用 ~146MB 大载荷场景（耗时长，日常不用开） |
 | `np_strict` | `0` | `1` = 新增直连域（云元数据端点 + LLM 统计/API 域）必须全部命中 NO_PROXY，用于 gy-006 cpu-2 配置落地验证；默认宽松（未纳入本批的 runner set 记 SKIP） |
@@ -156,6 +156,34 @@ NOT-SELECTED，summary 里逐条列出。判定见 `CASES.md` 的 K5 一行：�
 实测结论（run 44728228545）：同名换内容后 302 落到新的 `untagger_<uuid>` 路径，
 新路径经 squid 拿到新内容 → 缓存键随内容变化，无旧副本污染。
 
+### 7. fallbackProxy 回退代理（test-squid 的 fallback = W8）
+
+gy-006 启用 `squid.fallbackProxy`（ascend-ci-deployment PR #3499 / chart 0.1.46，
+revision 171）：默认接管**三个 input URL**（`download.pytorch.org/whl/cpu`、rust 含 crates、
+`mirror.sjtu.edu.cn` 的 `/pytorch-wheels/` 与 `/pypi-packages/`），响应带
+`X-Fallback-Proxy: 1`；第 4 个 input（`mirrors.huaweicloud.com` 的
+`/repository/pypi/{simple,packages}/`）由 `squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled`
+单独控制（默认 false，仅 hk-001 等 4-input 集群开启）。其余源仍走 urlRewrite helper（无该头）。
+用例 W8 分两段：A 客户端路径（200/206 + fallback 头 + 内容/链接归一化 + helper 边界负向；
+A4 按第 4 input 自适探测：4-input 集群断言 header + simple 页 + 真实包，3-input 集群改为
+负向断言直连 200 + 内容 OK + 无 fallback 头并输出 `⏭️` 提示）；B 上游 tier 可达性（直连或
+via-proxy 逐 tier 验证，已知 403/404/连接不可达记 WARN）。
+**非 fallback 集群（rewrite/direct）整阶段 exit 2 SKIP，不会误红。**
+
+```bash
+# 只跑 W8（只有 fallback + summary 两个 job）
+gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-test \
+  --ref main -f only=fallback -f 'runner=["linux-amd64-cpu-2", "gy-006"]'
+
+# 编号别名等价
+gh workflow run test-squid.yaml --ref main -f only=w8 \
+  -f 'runner=["linux-amd64-cpu-2", "gy-006"]'
+```
+
+判定见 `CASES.md` 的 W8 一行与 `fallback 组` 小节；详细日志在 artifact
+`test-squid-fallback` 的 `fallback-paths.phase.log` / `fallback-tiers.phase.log`。
+runner 侧无故障注入机制（不改集群配置），tier 强杀由 chart 单测 + 本地强制失败注入覆盖。
+
 ## 二、前置条件（缺一不可）
 
 1. **runner 注入 squid**：目标 runner set 的 pod 模板必须已注入
@@ -227,6 +255,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `squid 并发测试` | 同对象阶梯并发、异对象并发、混合工具并行 |
 | `vllm 通信模拟` | ModelScope/HF 双通道模型下载 + OpenAI API 8 并发 SSE（自带 mock origin） |
 | `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only） |
+| `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：默认 3 input（+ 4-input 集群的 mirrors.huaweicloud pypi）客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向；A4 按第 4 input 自适探测）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
 | `上游通道健康` | gh-proxy 延迟预算（p50≤5s，A/B 对照）+ read_timeout 数据留档（R17，runner 层 only；Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量） |
 | `镜像构建网络模拟` | vllm-ascend Dockerfile.310p 外网面复刻（R18）：catlass 子模块（gitcode.com pinned commit）+ cmake 第三方压缩包（cann-src-third-party ×5 两遍拉取 sha256 比对）+ clone vllm 大 pack（squid 302 → git-cdn，**无 302 即判红**）+ OBS 静态资产（CANN `.run` Range/HEAD 带 Referer、CI 覆盖率 JSON/tar.gz 魔数、gitleaks ELF 执行、负样本 404） |
 | `no_proxy × CA 注入矩阵` | CA 形态取证（纯 squid CA vs bundle）+ no_proxy 生效性 + 排他/union/追加三语义工具的直连/MITM 双路径矩阵 + 新增直连域（云元数据端点、LLM 统计/API 域，PR #2194）是否真的绕开 squid（R19，独立脚本 no-proxy-ca-test.sh；TLS-FAIL 红、NO_PROXY-MISS 红、OTHER-ERR/SKIP 不判红） |
@@ -234,7 +263,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `索引页陈旧复现` | R15 opt-in（`stale_index=1`）：2026-10-29 triton-ascend post2 构建失败回归守卫。源站索引页 `Cache-Control: max-age=1296000`（15 天）使 squid 判新鲜、不回源，镜像重新生成索引后仍供旧页（18:32:58 形态）。三个阶段：mock 机制证据（翻页后仍供旧页只打印 ⚠️，因 pod IP 主机不匹配域级 ACL）+ 真实域索引页缓存性（裸 URL ×4 + 唯一 query ×2，任一发 HIT/`fwd=stale`/Vary `mismatch` 即**判红**；query 形态专测 deny 正则是否容忍 `?`——`.../$` 写法在带 query 时失配）+ 真实索引页经 squid vs 源站直连 href 清单对照（`STALE_STRICT=1` 时 HIT 且 Age>900s 判红）。独立脚本 `repro-stale-index.sh`，runner 层 only |
 | `PEP 658 metadata 不缓存` | R22 opt-in（`pip_metadata=1`）：2026-10-31 pip hash 校验事故回归守卫。CDN 按 `Accept-Encoding` 实际压缩但不发 `Vary`，squid 存储副本无 Vary 键 → 首个请求者编码定型共享（`reply_header_replace` 只改客户端响应头，不影响存储副本与缓存键）；pip metadata 请求只收 identity 且不解码（`decode_content=False`），拿到 gzip 变体后 sha256 必挂。三个判定：mock origin（三种后缀 `.whl/.tar.gz/.zip.metadata` 的 gzip 预热 + identity 请求，`Cache-Status` 出现 hit/`fwd=stale`/`detail=mismatch` 即**判红**，且 identity 响应体 sha256 必须等于源站 identity、不得是 gzip 魔数；同 host 三种本体二连发必须 HIT 作负样本守卫）+ 真实域 `.whl.metadata`（默认 torch wheel + `.metadata`）经 squid 3 发不得 HIT、identity 体与源站直连 sha256 一致 + 真实 pip 解析（`--dry-run --no-deps`，出现 hash mismatch 判红，网络/版本原因记 SKIP）。修复配置：`acl pip_metadata urlpath_regex -i \.(whl|tar\.gz|zip)\.metadata$` + `cache deny pip_metadata` + `collapsed_forwarding_access deny pip_metadata`（后缀全 host 生效，本体不受影响）。独立脚本 `repro-pip-metadata.sh`，runner 层 only |
 | `apt by-hash 长缓存` | R24 opt-in（`apt_byhash=1`）：#2443 回归守卫（chart 0.1.31 / PR #2746）。`/ubuntu(-ports)/dists/.../by-hash/<alg>/<hash>` 是内容寻址不可变对象（文件名即内容 sha256，源站 `max-age=1296000`），却被 `cache deny hc_repo mutable_meta_with_by_hash` 一并拒缓存 → `apt-get update` 每次全量回源（cn12-001 单副本 81min / 592 请求 / 560 MISS / 1.8 GiB）。两个判定：`byhash`（从真实 Release 的 SHA256 段解析出对象 URL，经 squid 连打 6 发，必须出现 HIT，且每发 200 的响应体 sha256 必须等于文件名哈希 → 否则判红，全 MISS 说明 deny 例外未落地）+ `mutable`（同一 dists 下非 by-hash 的 `InRelease` / 原 `Packages.gz` 带 run 唯一 query 连打 3 发，不得由缓存作答 → 否则判红，证明 `!by_hash` 没把可变索引一起放开）。另有 `immutable` 阶段证明长缓存前提成立：源站真值两遍（不同 cache-buster）+ 条件请求（`If-None-Match` 用首遍 ETag，应 304）+ 对端镜像（`mirrors.huaweicloud.com`）同路径 + 非 by-hash 索引本体当前内容，四路都必须哈希成文件名里的 sha256，任一不符判红（内容漂移必然反映为哈希不等，所以每轮都能抓到）；该阶段不需要 squid，本地可直跑。独立脚本 `repro-apt-byhash.sh`，runner 层 only；`immutable_file` 豁免（`squid_stale_index_hit_total` 恒 0）只在 squid 内部日志/Prometheus 可见，脚本只留档 HIT 时的 Age |
-| `真实工具链 e2e` | 真实客户端工具（pip/apt/npm/uv/go/wget/git-lfs/modelscope/model+dataset/git）零镜像配置跑通；另复刻上游仓库 CI 现状：`download.pytorch.org` torch 索引、`hf download` + `HF_ENDPOINT=hf-mirror.com`；`heavy=1` 追加 torch wheel 全量下载 + rustup/conda/cmake/bazel/precommit |
+| `真实工具链 e2e` | 真实客户端工具（pip/apt/npm/uv/go/wget/git-lfs/modelscope/model+dataset/git）零镜像配置跑通；另复刻上游仓库 CI 现状：`download.pytorch.org` torch 索引、`hf download` + `HF_ENDPOINT=hf-mirror.com`；`tool-hf` 失败统一 SKIP（HF 外部限流/quota、pip/CLI 缺失、下载/落盘/内容异常均不判红）；`heavy=1` 追加 torch wheel 全量下载 + rustup/conda/cmake/bazel/precommit |
 | ~~`git-cdn 未同步 SHA 回源复现`~~ | R23（G3）已从本套件摘除，统一在 `test-gitcdn.yaml` 的 `gitcdn-unsynced` job 执行（见 1.5），避免同一条用例两处维护 |
 | `GitCode LFS store_id 缓存键` | opt-in（`lfs_store_id=1`）：两个 CDN 域各测一遍——**A. `lfs-cdn`**：两次 POST batch（同 oid）拿同路径、不同 `auth_key` 的下载 URL；**B. `file-cdn`**：同一 Release 资产两次访问，302 的 `Location` 路径相同、`auth_key` 不同（默认 `zhoucungen/gitcode-oauth` 的 `install.sh`）。每个域经 squid 各下载两次，断言 ① 两发 200 且内容 sha256 一致（LFS 还须 == pointer `oid`，证明签名没被拆坏）② 第二发响应 `Cache-Status`/`X-Cache-Lookup` 有 `hit`（决定性判据；第一发若已是命中说明对象被预热，仍能证明新签名复用既有缓存对象）③ 至少一发有 squid 痕迹，否则用例无效 ④ 负样本：非 CDN 域（默认 `pypi.org/simple/six/`）同 URL 二发 HIT、换 query 必须 MISS，证明 `store_id_access` 只放行两个 CDN 域。注意 squid 7.x 把 `TCP_REFRESH_UNMODIFIED` 也标成 `hit`，客户端无法硬区分真 `TCP_HIT`，`override-lastmod` 的收益需 access.log `HIER_NONE` 佐证。另有一致性阶段（同名/同路径换内容是否会被旧副本污染，因 refresh `min` 达 10080 分钟）：LFS 路径必须含 oid（内容寻址，不满足即判红）；file-cdn 同名资产在两个 release 下必须落在不同路径（`untagger_<uuid>`，相同只记 ⚠️）；再用伪造 `auth_key` 打已缓存路径，记录 HIT 是否会跳过签名校验（公开对象无影响，仅留档）。仓库 secret `CQ_GITCODE_TOKEN` 存在时会再做「同名替换」实证：建临时仓库/release → 上传 `probe.bin`（A）→ 经 squid 预热确认 HIT → 删附件同名重传（B）→ 再取 302 比路径；路径变了即「换内容必换键」，路径没变则代理/直连对照，代理供旧 A 而直连是新 B 判红（实证旧副本污染），结束删 release/自建仓库。file-cdn 单轮 `detail=mismatch` 会换新签名重试一轮，两轮都 MISS 才判红。前提不成立（无代理 / 域名在 NO_PROXY / 仓库无 LFS / batch 需鉴权 / 对象超上限 / 资产 URL 失效 / token 无写权限）记 SKIP。独立脚本 `repro-lfs-storeid.sh`，runner 层 only |
 | `容器层·*（CANN 镜像）` | 功能/并发/vllm/工具链/miss-p95/镜像构建/no_proxy×CA 矩阵七组在 `cann:9.0.0-a3-ubuntu22.04-py3.12` 容器里各跑一遍（多验 CA 信任路径 + 镜像内 gitconfig 形态）；容器层 job 用 needs 链串行（container hook 并发挂死竞态，issue #2） |
@@ -258,7 +287,7 @@ gh run view --job <job_id> --repo ascend-gha-runners/squid-gha-integration-test 
   - `timings.tsv` —— 各阶段 PASS/FAIL 与耗时
   - `probes.tsv` —— 各探测点的原始证据（状态码、Cache-Status、耗时）
   - `origin-*.log` —— mock origin 日志（仅 vllm 组）
-- **判定口径**：TSV 里任一 FAIL → 套件非零退出 → job 红；`⚠️` 仅记录数据不影响结论
+- **判定口径**：TSV 里任一 FAIL → 套件非零退出 → job 红；`⚠️` 仅记录数据不影响结论；`tool-hf` 已知外部 HF 限流：失败记 SKIP（exit 2）不判红
 
 ## 五、本地冒烟（可选，改脚本后先自测）
 

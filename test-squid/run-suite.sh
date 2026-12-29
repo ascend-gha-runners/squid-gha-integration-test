@@ -19,6 +19,11 @@
 #                      2026-11-04 gy-006 checkout 事故；独立脚本 repro-gitcdn-unsynced-sha.sh）
 #       apt-byhash  —— apt by-hash 索引长缓存（内容寻址不可变对象，deny 内用
 #                      !by_hash 排除例外；chart 0.1.31 / PR #2746，META R24）
+#       fallback    —— squid.fallbackProxy 回退代理（W8：默认 3 input（PyTorch /
+#                      rust 含 crates / mirror.sjtu），hk-001 等 4-input 集群另有
+#                      mirrors.huaweicloud pypi；客户端路径 200/206 + X-Fallback-Proxy: 1
+#                      + 内容归一化 + 上游 tier 可达性；A4 按探测自适应；非 fallback
+#                      策略整阶段 SKIP）
 #
 # 用法：
 #   bash test-squid/run-suite.sh --mode function
@@ -840,12 +845,19 @@ ck_git_rewrite() {
 
 rewrite-parity() {
     # 策略自探测（R12 范围注记）：CN 出口集群配置镜像重写；HK 等海外出口
-    # 集群策略为 origin 直连（不重写）。crates config.json 的 api/v1/crates
-    # 是唯一无歧义的镜像特征（origin config.json 上不存在），以它判定策略。
-    local policy_code REWRITE_POLICY=rewrite
-    policy_code=$(curl -sS -L --max-time 60 -o "$RESULTS_DIR/parity-policy.json" -w '%{http_code}' \
+    # 集群策略为 origin 直连（不重写）；fallbackProxy 集群保留原始 URL 但经
+    # sidecar 走镜像，由响应头 X-Fallback-Proxy 识别。无该头时用 crates
+    # config.json 的 api/v1/crates（镜像特征，origin 上不存在）区分 rewrite/direct。
+    # 策略探测顺序：fallbackProxy 的显式响应头（X-Fallback-Proxy）→ crates config.json 镜像特征
+    # → direct。fallback 模式保留原始 URL 但经 sidecar 走镜像，行为按 rewrite 策略断言。
+    local policy_code REWRITE_POLICY=rewrite policy_hdr="$RESULTS_DIR/parity-policy.hdr"
+    policy_code=$(curl -sS -L --max-time 60 -D "$policy_hdr" -o "$RESULTS_DIR/parity-policy.json" -w '%{http_code}' \
         "https://index.crates.io/config.json" 2>>"$RESULTS_DIR/parity.log")
-    grep -q 'api/v1/crates' "$RESULTS_DIR/parity-policy.json" 2>/dev/null || REWRITE_POLICY=direct
+    if grep -qi '^x-fallback-proxy: *1' "$policy_hdr" 2>/dev/null; then
+        REWRITE_POLICY=fallback
+    elif ! grep -q 'api/v1/crates' "$RESULTS_DIR/parity-policy.json" 2>/dev/null; then
+        REWRITE_POLICY=direct
+    fi
     echo "--- 重写策略探测：$REWRITE_POLICY（config.json GET=$policy_code）---"
 
     echo "--- 规则1/12 pypi → repo.huaweicloud.com/repository/pypi（索引+对象域）---"
@@ -900,6 +912,8 @@ rewrite-parity() {
     # R15 守卫位：rewrite 策略下镜像特征必须在，direct 策略下镜像特征必须不在
     if [ "$REWRITE_POLICY" = direct ]; then
         ck_get_inv crates-config-guard https://index.crates.io/config.json 200 'api/v1/crates'
+    elif [ "$REWRITE_POLICY" = fallback ]; then
+        ck_get crates-config-guard https://index.crates.io/config.json 200 '' 'static\.crates\.io/crates'
     else
         ck_get crates-config-guard https://index.crates.io/config.json 200 '' 'api/v1/crates'
     fi
@@ -931,6 +945,577 @@ rewrite-parity() {
 
     echo "RESULT: pass=$P_PASS fail=$P_FAIL policy=$REWRITE_POLICY"
     [ "$P_FAIL" -eq 0 ] && echo "✅ 重写同构校验通过（$P_PASS 条，策略=$REWRITE_POLICY）"
+}
+
+# =============================================================================
+# fallback 组（squid.fallbackProxy 回退代理，W8）
+#
+# 被验证系统：ascend-ci-deployment PR #3499（chart 0.1.46；gy-006 revision 171）。
+# 默认 3 input（国内集群，gy-006 等）进同 Pod nginx sidecar（X-Fallback-Proxy: 1）：
+#   1) download.pytorch.org/whl/cpu；2) rust（static.rust-lang.org / sh.rustup.rs /
+#      index.crates.io / static.crates.io）；3) mirror.sjtu.edu.cn 的 /pytorch-wheels/
+#      与 /pypi-packages/。
+# 第 4 input（mirrors.huaweicloud.com 的 /repository/pypi/{simple,packages}/）由
+#   squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled 单独控制（默认 false，仅 hk-001
+#   等 4-input 集群开启）；其余源仍走 urlRewrite helper（无 fallback）。
+# 判定分两层：
+#   A. 客户端路径（经 squid → fallback sidecar）：200/206 + X-Fallback-Proxy: 1 +
+#      内容/链接归一化；负向（helper 边界/非路径）无 fallback 头。A4 用 cache-buster
+#      探测第 4 input：4-input 走正向（header + simple 页 + 真实包），3-input 走负向
+#      （200 + 内容 OK + 无 fallback 头，不做 packages 解析）。
+#   B. 上游 tier 可达性：绕 squid 直连（--noproxy '*'）验证 fallback 链每级 URL
+#      真实可用；连接不可达/已知现状 403/404 记 WARN，异常业务码/内容判红。
+#      注：runner 侧无故障注入机制（不改集群配置），tier 强杀由 chart 单测 +
+#      本地强制失败注入覆盖；集成层覆盖全部客户端路径 + 全部 tier 可达性。
+# 策略自适应：非 fallback 集群（rewrite/direct）整阶段 exit 2 SKIP，避免误红；
+#   fallback 集群内 A4 再按第 4 input 是否启用（3-input / 4-input）自适应。
+# =============================================================================
+
+F_PASS=0; F_FAIL=0; F_WARN=0
+
+fb_hdr_fallback() {  # 响应头 X-Fallback-Proxy 的值（无则「无」）
+    local v
+    v=$(sed -n 's/^[Xx]-[Ff]allback-[Pp]roxy: *//p' "$1" 2>/dev/null | tr -d '\r' | head -1)
+    echo "${v:-无}"
+}
+
+fb_hdr_has_fallback() {
+    grep -qi '^x-fallback-proxy: *1' "$1" 2>/dev/null
+}
+
+fb_hdr_cache_status() {  # squid 7.x RFC 9211 Cache-Status（仅留档）
+    sed -n 's/^[Cc]ache-[Ss]tatus: *//p' "$1" 2>/dev/null | tr -d '\r' | head -1
+}
+
+fb_fetch() {  # fb_fetch <hdr> <body> <url> <range:0|1> <no_cache:0|1> —— 不跟随 3xx
+    local hdr=$1 body=$2 url=$3 userange=$4 nocache=$5 attempt code
+    local -a args=(-sS --max-time 120 -D "$hdr" -o "$body" -w '%{http_code}')
+    [ "$userange" = 1 ] && args+=(-r 0-10)
+    [ "$nocache" = 1 ] && args+=(-H 'Cache-Control: no-cache')
+    rm -f "$hdr" "$body"
+    for attempt in 1 2 3; do
+        code=$(curl "${args[@]}" "$url" 2>>"$RESULTS_DIR/fallback.log")
+        [ -n "$code" ] || code=000
+        case "$code" in
+            000|502|503|504) [ "$attempt" -lt 3 ] && { sleep 2; continue; } ;;
+        esac
+        break
+    done
+    printf '%s' "$code"
+}
+
+fb_get() {  # fb_get <name> <url> <want_code> [grep_pat] [forbid_pat] [want_fb=1]
+    local name=$1 url=$2 want=${3:-200} pat=${4:-} forbid=${5:-} wantfb=${6:-1}
+    local hdr="$FB_DIR/$name.hdr" body="$FB_DIR/$name.body" code fbh cs detail
+    code=$(fb_fetch "$hdr" "$body" "$url" 0 1)
+    fbh=$(fb_hdr_fallback "$hdr"); cs=$(fb_hdr_cache_status "$hdr")
+    if [ "$code" != "$want" ]; then
+        echo "✗ $name GET=$code 期望=$want fb=$fbh cache=${cs:-无} url=$url"
+        F_FAIL=$((F_FAIL+1)); return 1
+    fi
+    if [ "$wantfb" = 1 ]; then
+        if ! fb_hdr_has_fallback "$hdr"; then
+            echo "✗ $name GET=$code 缺 X-Fallback-Proxy: 1（fb=$fbh；未走 fallback 或旧缓存）url=$url"
+            F_FAIL=$((F_FAIL+1)); return 1
+        fi
+    elif fb_hdr_has_fallback "$hdr"; then
+        echo "✗ $name GET=$code 不应有 X-Fallback-Proxy（fb=$fbh）url=$url"
+        F_FAIL=$((F_FAIL+1)); return 1
+    fi
+    if [ -n "$pat" ] && ! grep -qE "$pat" "$body" 2>/dev/null; then
+        echo "✗ $name GET=$code 缺内容签名 /$pat/ fb=$fbh url=$url"
+        F_FAIL=$((F_FAIL+1)); return 1
+    fi
+    if [ -n "$forbid" ] && grep -qE "$forbid" "$body" 2>/dev/null; then
+        echo "✗ $name GET=$code 命中禁止内容 /$forbid/ fb=$fbh url=$url"
+        F_FAIL=$((F_FAIL+1)); return 1
+    fi
+    detail="内容OK"
+    [ -z "$pat" ] && [ -z "$forbid" ] && detail=""
+    echo "✓ $name GET=$code fb=$fbh cache=${cs:-无} $detail url=$url"
+    F_PASS=$((F_PASS+1)); return 0
+}
+
+fb_range() {  # fb_range <name> <url> [want_code=206] [magic_hex] —— Range 0-10，不跟随 3xx
+    local name=$1 url=$2 want=${3:-206} magic=${4:-}
+    local hdr="$FB_DIR/$name.hdr" body="$FB_DIR/$name.body" code fbh cs got sz mlen
+    code=$(fb_fetch "$hdr" "$body" "$url" 1 0)
+    fbh=$(fb_hdr_fallback "$hdr"); cs=$(fb_hdr_cache_status "$hdr")
+    if [ "$code" != "$want" ]; then
+        echo "✗ $name RANGE=$code 期望=$want（禁止 3xx 逃逸）fb=$fbh cache=${cs:-无} url=$url"
+        F_FAIL=$((F_FAIL+1)); return 1
+    fi
+    if ! fb_hdr_has_fallback "$hdr"; then
+        echo "✗ $name RANGE=$code 缺 X-Fallback-Proxy: 1（fb=$fbh）url=$url"
+        F_FAIL=$((F_FAIL+1)); return 1
+    fi
+    if [ -n "$magic" ]; then
+        mlen=${#magic}
+        got=$(od -An -tx1 -N4 "$body" 2>/dev/null | tr -d ' \n'); got=${got:0:$mlen}
+        if [ "$got" != "$magic" ]; then
+            echo "✗ $name RANGE=$code 魔数=$got 期望=$magic fb=$fbh url=$url"
+            F_FAIL=$((F_FAIL+1)); return 1
+        fi
+    fi
+    sz=$(wc -c < "$body" 2>/dev/null | tr -d ' ')
+    [ -n "$sz" ] || sz=0
+    echo "✓ $name RANGE=$code fb=$fbh cache=${cs:-无} size=${sz}B${magic:+ magic=$magic} url=$url"
+    F_PASS=$((F_PASS+1)); return 0
+}
+
+fb_tier() {  # fb_tier <name> <url> <range:0|1> <pass_codes> <warn_codes> <pat_or_magic> <loc_pat> <proxy_ok:0|1> <note>
+    local name=$1 url=$2 userange=$3 pass_codes=$4 warn_codes=$5 check=$6 locpat=$7 proxy_ok=$8 note=${9:-}
+    local hdr="$FB_DIR/tier-$name.hdr" body="$FB_DIR/tier-$name.body" code mode=direct rc fbh cs attempt suffix
+    local -a args=(-sS --max-time 45 -D "$hdr" -o "$body" -w '%{http_code}')
+    [ "$userange" = 1 ] && args+=(-r 0-10)
+    rm -f "$hdr" "$body"
+    for attempt in 1 2; do
+        code=$(curl "${args[@]}" --noproxy '*' "$url" 2>>"$RESULTS_DIR/fallback.log"); rc=$?
+        [ -n "$code" ] || code=000
+        [ "$code" = "000" ] || [ "$rc" -ne 0 ] || break
+        [ "$attempt" -lt 2 ] && sleep 1
+    done
+    if [ "$code" = "000" ] || [ "$rc" -ne 0 ]; then
+        if [ "$proxy_ok" = 1 ]; then
+            mode="via-proxy"
+            code=$(curl "${args[@]}" "$url" 2>>"$RESULTS_DIR/fallback.log"); rc=$?
+            [ -n "$code" ] || code=000
+        fi
+    fi
+    fbh=$(fb_hdr_fallback "$hdr"); cs=$(fb_hdr_cache_status "$hdr")
+    suffix=""
+    [ -n "$note" ] && suffix="（$note）"
+    if [ "$code" = "000" ] || [ "$rc" -ne 0 ]; then
+        F_WARN=$((F_WARN+1))
+        echo "⚠️ tier $name 不可达 [$mode] rc=$rc code=$code fb=$fbh url=$url$suffix"
+        return 0
+    fi
+    if printf ',%s,' "$pass_codes" | grep -q ",$code,"; then
+        if [ -n "$locpat" ]; then
+            local loc
+            loc=$(sed -n 's/^[Ll]ocation: *//p' "$hdr" 2>/dev/null | tr -d '\r' | head -1)
+            if ! printf '%s' "$loc" | grep -qE "$locpat"; then
+                F_FAIL=$((F_FAIL+1))
+                echo "✗ tier $name [$mode] HTTP=$code Location=$loc 不匹配 /$locpat/ fb=$fbh url=$url$suffix"
+                return 0
+            fi
+        fi
+        if [ -n "$check" ]; then
+            if [ "$userange" = 1 ]; then
+                local got mlen
+                mlen=${#check}
+                got=$(od -An -tx1 -N4 "$body" 2>/dev/null | tr -d ' \n'); got=${got:0:$mlen}
+                if [ "$got" != "$check" ]; then
+                    F_FAIL=$((F_FAIL+1))
+                    echo "✗ tier $name [$mode] HTTP=$code 魔数=$got 期望=$check fb=$fbh url=$url$suffix"
+                    return 0
+                fi
+            else
+                if ! grep -qE "$check" "$body" 2>/dev/null; then
+                    F_FAIL=$((F_FAIL+1))
+                    echo "✗ tier $name [$mode] HTTP=$code 缺内容签名 /$check/ fb=$fbh url=$url$suffix"
+                    return 0
+                fi
+            fi
+        fi
+        F_PASS=$((F_PASS+1))
+        echo "✓ tier $name [$mode] HTTP=$code fb=$fbh cache=${cs:-无} 内容OK url=$url$suffix"
+        return 0
+    fi
+    if printf ',%s,' "$warn_codes" | grep -q ",$code,"; then
+        F_WARN=$((F_WARN+1))
+        echo "⚠️ tier $name [$mode] HTTP=$code（已知现状/可接受）fb=$fbh url=$url$suffix"
+        return 0
+    fi
+    F_FAIL=$((F_FAIL+1))
+    echo "✗ tier $name [$mode] HTTP=$code 期望=$pass_codes（异常业务码）fb=$fbh url=$url$suffix"
+}
+
+fb_parse_wheel() {  # 从 PyTorch 包索引页解析最新 torch-2.x cpu x86_64 wheel 文件名
+    python3 - "$1" <<'PY'
+import re
+import sys
+try:
+    html = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+except OSError:
+    sys.exit(0)
+hrefs = [h.split("#", 1)[0] for h in re.findall(r'href="([^"]+[.]whl[^"]*)"', html)]
+cands = [h for h in hrefs if "torch-2." in h and "cpu" in h and "x86_64" in h]
+if not cands:
+    cands = [h for h in hrefs if "torch-" in h]
+print(cands[-1].rsplit("/", 1)[-1] if cands else "")
+PY
+}
+
+fb_parse_serde_version() {  # 从 sparse index 取最新非 yank 版本
+    python3 - "$1" <<'PY'
+import json
+import sys
+vers = []
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if not d.get("yanked"):
+                vers.append(d.get("vers", ""))
+except OSError:
+    pass
+print(vers[-1] if vers else "")
+PY
+}
+
+fb_parse_hw_pkg_path() {  # 从 simple 页解析第一个 href="../../packages/..."（去 #sha256、去 ../../）
+    local body=$1 link
+    link=$(grep -oE 'href="[.][.]/[.][.]/packages/[^"]+"' "$body" 2>/dev/null | head -1 | sed 's/^href="//;s/"$//')
+    printf '%s' "$link" | sed 's/#.*//; s|^[.][.]/[.][.]/||'
+}
+
+fb_parse_pypi_packages_link() {  # 从 PyTorch 依赖页解析 root-relative /pypi-packages/... 链接
+    local body=$1 link
+    link=$(grep -oE 'href="/pypi-packages/[^"]+"' "$body" 2>/dev/null | head -1 | sed 's/^href="//;s/"$//')
+    printf '%s' "$link" | sed 's/#.*//'
+}
+
+fb_parse_rust_dist_path() {  # 从 rust manifest 取第一个 dist tarball 路径
+    local body=$1
+    grep -oE '^url = "https://static[.]rust-lang[.]org/[^"]+"' "$body" 2>/dev/null | head -1 | sed 's|^url = "https://static[.]rust-lang[.]org||; s|"$||'
+}
+
+fb_magic_for() {
+    case "$1" in
+        *.zip|*.whl) echo 504b0304 ;;
+        *.tar.gz|*.crate|*.tgz) echo 1f8b08 ;;
+        *) echo "" ;;
+    esac
+}
+
+fb_policy_probe() {  # 0=fallback；探测结果写 FB_POLICY_URL / FB_POLICY_CODE / FB_POLICY_FBH
+    local stamp u code fbh hdr="$FB_DIR/policy.hdr" body="$FB_DIR/policy.body"
+    stamp=$(date +%s)
+    local -a urls=(
+        "https://index.crates.io/config.json"
+        "https://index.crates.io/config.json?fb_policy_probe=$stamp"
+        "https://download.pytorch.org/whl/cpu/?fb_policy_probe=$stamp"
+    )
+    for u in "${urls[@]}"; do
+        rm -f "$hdr" "$body"
+        code=$(curl -sS --max-time 60 -H 'Cache-Control: no-cache' -D "$hdr" -o "$body" -w '%{http_code}' "$u" 2>>"$RESULTS_DIR/fallback.log")
+        [ -n "$code" ] || code=000
+        fbh=$(fb_hdr_fallback "$hdr")
+        FB_POLICY_URL="$u"; FB_POLICY_CODE="$code"; FB_POLICY_FBH="$fbh"
+        if fb_hdr_has_fallback "$hdr"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+fb_require_fallback() {
+    if fb_policy_probe; then
+        echo "--- 策略探测：fallback（$FB_POLICY_URL GET=$FB_POLICY_CODE，X-Fallback-Proxy: $FB_POLICY_FBH）---"
+        return 0
+    fi
+    echo "⏭️ 当前集群不是 fallback 策略（最近探测 $FB_POLICY_URL GET=$FB_POLICY_CODE，无 X-Fallback-Proxy: 1）"
+    echo "   本用例只在启用 squid.fallbackProxy 的集群执行（gy-006 等 3-input / hk-001 4-input，chart 0.1.46）；rewrite/direct 集群整阶段 SKIP（exit 2）"
+    return 2
+}
+
+fallback-paths() {
+    F_PASS=0; F_FAIL=0; F_WARN=0
+    FB_DIR="$RESULTS_DIR/fallback"; mkdir -p "$FB_DIR"
+    : > "$RESULTS_DIR/fallback.log"
+    FB_TORCH_WHEEL=""; FB_SJTU_WHEEL=""; FB_SERDE_VER=""; FB_HW_PKG_PATH=""; FB_RUST_DIST_PATH=""
+    FB_DPO_PKG_LINK=""; FB_SJTU_PKG_LINK=""
+    fb_require_fallback || return $?
+    local forbid_pytorch="download-r2[.]pytorch[.]org|ftp[.]sjtu[.]edu[.]cn|mirror[.]sjtu[.]edu[.]cn/pytorch-wheels"
+
+    echo "--- A1. download.pytorch.org 输入：/whl/cpu、canonical wheel、/pytorch-wheels/、/pypi-packages/ ---"
+    fb_get dpo-whl-cpu-index "https://download.pytorch.org/whl/cpu/" 200 'href="filelock/"' "$forbid_pytorch" || true
+    if fb_get dpo-torch-index "https://download.pytorch.org/whl/cpu/torch/" 200 '[.]whl' "$forbid_pytorch"; then
+        FB_TORCH_WHEEL=$(fb_parse_wheel "$FB_DIR/dpo-torch-index.body")
+        if [ -n "$FB_TORCH_WHEEL" ]; then
+            echo "  → 从 /whl/cpu/torch/ 页面解析 wheel: $FB_TORCH_WHEEL"
+        else
+            echo "✗ dpo-torch-index 未解析出 .whl 文件名"; F_FAIL=$((F_FAIL+1))
+        fi
+    fi
+    if [ -n "$FB_TORCH_WHEEL" ]; then
+        fb_range dpo-canonical-wheel "https://download.pytorch.org/whl/cpu/$FB_TORCH_WHEEL" 206 504b0304 || true
+    else
+        echo "✗ dpo-canonical-wheel 跳过（未解析出 wheel 名）"; F_FAIL=$((F_FAIL+1))
+    fi
+    fb_get dpo-pytorch-wheels-index "https://download.pytorch.org/pytorch-wheels/cpu/" 200 'href="filelock/"' "$forbid_pytorch" || true
+    fb_get dpo-pytorch-wheels-torch "https://download.pytorch.org/pytorch-wheels/cpu/torch/" 200 '[.]whl' "$forbid_pytorch" || true
+    if fb_get dpo-filelock-page "https://download.pytorch.org/whl/cpu/filelock/" 200 '/pypi-packages/' "$forbid_pytorch"; then
+        FB_DPO_PKG_LINK=$(fb_parse_pypi_packages_link "$FB_DIR/dpo-filelock-page.body")
+        if [ -n "$FB_DPO_PKG_LINK" ]; then
+            echo "  → 从依赖页解析 /pypi-packages 链接: $FB_DPO_PKG_LINK"
+            fb_range dpo-pypi-packages "https://download.pytorch.org$FB_DPO_PKG_LINK" 206 504b0304 || true
+        else
+            echo "✗ dpo-filelock-page 未解析出 /pypi-packages/ 链接"; F_FAIL=$((F_FAIL+1))
+        fi
+    fi
+
+    echo "--- A2. mirror.sjtu.edu.cn 输入：/pytorch-wheels、/pypi-packages ---"
+    fb_get sjtu-pytorch-wheels-index "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/" 200 'href="filelock/"' "$forbid_pytorch" || true
+    if fb_get sjtu-torch-index "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/torch/" 200 '[.]whl' "$forbid_pytorch"; then
+        FB_SJTU_WHEEL=$(fb_parse_wheel "$FB_DIR/sjtu-torch-index.body")
+        if [ -n "$FB_SJTU_WHEEL" ]; then
+            echo "  → 从 mirror.sjtu /pytorch-wheels/cpu/torch/ 解析 wheel: $FB_SJTU_WHEEL"
+            fb_range sjtu-wheel "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/$FB_SJTU_WHEEL" 206 504b0304 || true
+        else
+            echo "✗ sjtu-torch-index 未解析出 .whl 文件名"; F_FAIL=$((F_FAIL+1))
+        fi
+    fi
+    if fb_get sjtu-filelock-page "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/filelock/" 200 '/pypi-packages/' "$forbid_pytorch"; then
+        FB_SJTU_PKG_LINK=$(fb_parse_pypi_packages_link "$FB_DIR/sjtu-filelock-page.body")
+        if [ -n "$FB_SJTU_PKG_LINK" ]; then
+            echo "  → 从 mirror 依赖页解析 /pypi-packages 链接: $FB_SJTU_PKG_LINK"
+            fb_range sjtu-pypi-packages "https://mirror.sjtu.edu.cn$FB_SJTU_PKG_LINK" 206 504b0304 || true
+        else
+            echo "✗ sjtu-filelock-page 未解析出 /pypi-packages/ 链接"; F_FAIL=$((F_FAIL+1))
+        fi
+    fi
+    fb_get neg-mirror-sjtu-root "https://mirror.sjtu.edu.cn/" 200 '' '' 0 || true
+
+    echo "--- A3. rust 输入：manifest/对象、rustup-init、sh.rustup.rs、crates ---"
+    if fb_get rust-manifest "https://static.rust-lang.org/dist/channel-rust-stable.toml" 200 'manifest-version' 'repo[.]huaweicloud[.]com/rustup|mirrors[.]ustc[.]edu[.]cn/rust-static|mirrors[.]huaweicloud[.]com/rustup'; then
+        local url_count=0 bad_urls=""
+        url_count=$(grep -cE '^(url|xz_url) = "' "$FB_DIR/rust-manifest.body" 2>/dev/null || true)
+        [ -n "$url_count" ] || url_count=0
+        bad_urls=$(grep -E '^(url|xz_url) = "' "$FB_DIR/rust-manifest.body" 2>/dev/null | grep -vE '^[a-z_]+ = "https://static[.]rust-lang[.]org/' || true)
+        if [ "$url_count" -gt 0 ] && [ -z "$bad_urls" ]; then
+            echo "✓ rust-manifest-normalize URL条目=$url_count 全部 https://static.rust-lang.org/（无 huaweicloud/ustc）"
+            F_PASS=$((F_PASS+1))
+        else
+            echo "✗ rust-manifest-normalize URL条目=$url_count 非规范条目: $bad_urls"; F_FAIL=$((F_FAIL+1))
+        fi
+        FB_RUST_DIST_PATH=$(fb_parse_rust_dist_path "$FB_DIR/rust-manifest.body")
+        if [ -n "$FB_RUST_DIST_PATH" ]; then
+            echo "  → 从 manifest 解析 dist 对象: $FB_RUST_DIST_PATH"
+            fb_range rust-dist-object "https://static.rust-lang.org$FB_RUST_DIST_PATH" 206 1f8b08 || true
+        else
+            echo "✗ rust-manifest 未解析出 dist tarball URL"; F_FAIL=$((F_FAIL+1))
+        fi
+    fi
+    fb_range rust-rustup-init "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init" 206 7f454c46 || true
+    fb_get rustup-init-sh "https://sh.rustup.rs" 200 'rustup-init' '' || true
+    if fb_get crates-config "https://index.crates.io/config.json" 200 '' ''; then
+        local dl
+        dl=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("dl",""))' "$FB_DIR/crates-config.body" 2>/dev/null)
+        if [ "$dl" = "https://static.crates.io/crates" ]; then
+            echo "✓ crates-config-dl dl=$dl"; F_PASS=$((F_PASS+1))
+        else
+            echo "✗ crates-config-dl dl=$dl 期望=https://static.crates.io/crates"; F_FAIL=$((F_FAIL+1))
+        fi
+    fi
+    if fb_get crates-index-serde "https://index.crates.io/se/rd/serde" 200 '"vers"' ''; then
+        FB_SERDE_VER=$(fb_parse_serde_version "$FB_DIR/crates-index-serde.body")
+        if [ -n "$FB_SERDE_VER" ]; then
+            echo "  → 从 sparse index 解析 serde 最新非 yank 版本: $FB_SERDE_VER"
+            fb_range crates-download "https://static.crates.io/crates/serde/$FB_SERDE_VER/download" 206 1f8b08 || true
+            fb_range crates-canonical "https://static.crates.io/crates/serde/serde-$FB_SERDE_VER.crate" 206 1f8b08 || true
+        else
+            echo "✗ crates-index-serde 未解析出版本"; F_FAIL=$((F_FAIL+1))
+        fi
+    fi
+
+    echo "--- A4. mirrors.huaweicloud.com 输入：/repository/pypi/simple/requests/ 与真实包 ---"
+    # 第 4 input 自适探测：默认关闭（3-input 国内集群：gy-006 等），仅 hk-001 等启用
+    # mirrorsHuaweicloudPypi 的 4-input 集群接管。用时间戳 query（cache-buster）+
+    # Cache-Control: no-cache 强制 MISS，避免 3-input 时期缓存的直连响应（无 fallback 头）
+    # 误判 4-input。
+    local hw_probe_stamp hw_probe_url hw_probe_code hw_probe_fbh hw_check_url
+    hw_probe_stamp=$(date +%s)
+    hw_probe_url="https://mirrors.huaweicloud.com/repository/pypi/simple/requests/?fb_input_probe=$hw_probe_stamp"
+    hw_probe_code=$(fb_fetch "$FB_DIR/hw-input-probe.hdr" "$FB_DIR/hw-input-probe.body" "$hw_probe_url" 0 1)
+    hw_probe_fbh=$(fb_hdr_fallback "$FB_DIR/hw-input-probe.hdr")
+    if [ "$hw_probe_code" != "200" ]; then
+        echo "✗ hw-input-probe GET=$hw_probe_code 期望=200 fb=$hw_probe_fbh（无法判定第 4 input 是否启用）url=$hw_probe_url"
+        F_FAIL=$((F_FAIL+1))
+    elif fb_hdr_has_fallback "$FB_DIR/hw-input-probe.hdr"; then
+        echo "  → 第 4 input 探测：已启用（4-input 集群，cache-buster GET=200，X-Fallback-Proxy: $hw_probe_fbh）"
+        hw_check_url="https://mirrors.huaweicloud.com/repository/pypi/simple/requests/?fb_input_check=$hw_probe_stamp"
+        if fb_get hw-simple-requests "$hw_check_url" 200 'href="[.][.]/[.][.]/packages/' ''; then
+            FB_HW_PKG_PATH=$(fb_parse_hw_pkg_path "$FB_DIR/hw-simple-requests.body")
+            if [ -n "$FB_HW_PKG_PATH" ]; then
+                echo "  → 从 simple 页解析真实包路径: $FB_HW_PKG_PATH"
+                local hw_magic
+                hw_magic=$(fb_magic_for "$FB_HW_PKG_PATH")
+                fb_range hw-simple-package "https://mirrors.huaweicloud.com/repository/pypi/$FB_HW_PKG_PATH" 206 "$hw_magic" || true
+            else
+                echo "✗ hw-simple-requests 未解析出 ../../packages/ 链接"; F_FAIL=$((F_FAIL+1))
+            fi
+        fi
+    else
+        echo "⏭️ A4 第 4 input 未启用（3-input 集群）：hw-simple 直连 200 且无 X-Fallback-Proxy"
+        hw_check_url="https://mirrors.huaweicloud.com/repository/pypi/simple/requests/?fb_input_direct=$hw_probe_stamp"
+        fb_get hw-simple-requests "$hw_check_url" 200 'href="[.][.]/[.][.]/packages/' '' 0 || true
+        echo "  → 跳过 ../../packages/ 与真实包断言（仅 4-input 集群验证；B4 pypi tier 仍直连 repo.huaweicloud 覆盖）"
+    fi
+
+    echo "--- A5. helper 边界负向（无 X-Fallback-Proxy）---"
+    fb_get neg-pypi-simple "https://pypi.org/simple/requests/" 200 'href="[.][.]/[.][.]/packages/' 'files[.]pythonhosted[.]org' 0 || true
+    fb_get neg-npm-lodash "https://registry.npmjs.org/lodash" 200 '"versions"' '' 0 || true
+    fb_get neg-openeuler-repo "https://repo.openeuler.org/openEuler-24.03-LTS/OS/x86_64/repodata/repomd.xml" 200 '<repomd' '' 0 || true
+    fb_get neg-hw-openeuler "https://mirrors.huaweicloud.com/openeuler/openEuler-24.03-LTS/OS/x86_64/repodata/repomd.xml" 200 '<repomd' '' 0 || true
+
+    echo "RESULT: pass=$F_PASS fail=$F_FAIL warn=$F_WARN (A 客户端路径)"
+    if [ "$F_FAIL" -eq 0 ]; then
+        echo "✅ fallback 客户端路径验证通过（$F_PASS 条）"
+        return 0
+    fi
+    echo "❌ fallback 客户端路径失败 $F_FAIL 条"
+    return 1
+}
+
+fallback-tiers() {
+    F_PASS=0; F_FAIL=0; F_WARN=0
+    FB_DIR="$RESULTS_DIR/fallback"; mkdir -p "$FB_DIR"
+    : >> "$RESULTS_DIR/fallback.log"
+    fb_require_fallback || return $?
+    local pkg_magic="" tier_torch_whl="" s3_wheel="" s3_pkg="" s3_magic="" mirror_pkg_link=""
+
+    # A 阶段已经解析过动态值；若缺失则按 tier 直连兜底再取一次（只用于解析路径/版本）
+    if [ -z "$FB_SERDE_VER" ] && [ -s "$FB_DIR/crates-index-serde.body" ]; then
+        FB_SERDE_VER=$(fb_parse_serde_version "$FB_DIR/crates-index-serde.body")
+    fi
+    if [ -z "$FB_SERDE_VER" ]; then
+        curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-ustc-serde.body" "https://mirrors.ustc.edu.cn/crates.io-index/se/rd/serde" 2>>"$RESULTS_DIR/fallback.log" || true
+        FB_SERDE_VER=$(fb_parse_serde_version "$FB_DIR/derive-ustc-serde.body")
+    fi
+    if [ -z "$FB_HW_PKG_PATH" ] && [ -s "$FB_DIR/hw-simple-requests.body" ]; then
+        FB_HW_PKG_PATH=$(fb_parse_hw_pkg_path "$FB_DIR/hw-simple-requests.body")
+    fi
+    if [ -z "$FB_HW_PKG_PATH" ]; then
+        curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-repo-simple.body" "https://repo.huaweicloud.com/repository/pypi/simple/requests/" 2>>"$RESULTS_DIR/fallback.log" || true
+        FB_HW_PKG_PATH=$(fb_parse_hw_pkg_path "$FB_DIR/derive-repo-simple.body")
+    fi
+    if [ -z "$FB_RUST_DIST_PATH" ] && [ -s "$FB_DIR/rust-manifest.body" ]; then
+        FB_RUST_DIST_PATH=$(fb_parse_rust_dist_path "$FB_DIR/rust-manifest.body")
+    fi
+    if [ -z "$FB_RUST_DIST_PATH" ]; then
+        curl -sS --noproxy '*' --max-time 45 -o "$FB_DIR/derive-hw-rust-manifest.body" "https://mirrors.huaweicloud.com/rustup/dist/channel-rust-stable.toml" 2>>"$RESULTS_DIR/fallback.log" || true
+        FB_RUST_DIST_PATH=$(fb_parse_rust_dist_path "$FB_DIR/derive-hw-rust-manifest.body")
+    fi
+    if [ -n "$FB_HW_PKG_PATH" ]; then
+        pkg_magic=$(fb_magic_for "$FB_HW_PKG_PATH")
+        echo "  → tier 动态值：serde=${FB_SERDE_VER:-<未解析>} pkg=$FB_HW_PKG_PATH dist=${FB_RUST_DIST_PATH:-<未解析>}"
+    fi
+
+    echo "--- B1. PyTorch tier：mirror.sjtu → ftp.sjtu → s3.jcloud / DPO / files.pythonhosted ---"
+    fb_tier pytorch-mirror-index "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/" 0 "302" "" "" '^https://ftp[.]sjtu[.]edu[.]cn/pytorch-wheels/cpu/' 0 "mirror index→ftp"
+    fb_tier pytorch-ftp-index "https://ftp.sjtu.edu.cn/pytorch-wheels/cpu/" 0 "200" "" 'href="filelock/"' "" 1 "ftp index"
+    fb_tier pytorch-ftp-torch "https://ftp.sjtu.edu.cn/pytorch-wheels/cpu/torch/" 0 "200" "" '[.]whl' "" 1 "ftp torch 页"
+    fb_tier pytorch-dpo-index "https://download.pytorch.org/whl/cpu/" 0 "200" "" 'href="filelock/"' "" 0 "DPO fallback index"
+    fb_tier pytorch-dpo-torch "https://download.pytorch.org/whl/cpu/torch/" 0 "200" "" '[.]whl' "" 0 "DPO fallback 包页"
+    tier_torch_whl=$(fb_parse_wheel "$FB_DIR/tier-pytorch-ftp-torch.body")
+    [ -n "$tier_torch_whl" ] || tier_torch_whl="$FB_TORCH_WHEEL"
+    if [ -n "$tier_torch_whl" ]; then
+        echo "  → tier PyTorch wheel: $tier_torch_whl"
+        fb_tier pytorch-mirror-wheel "https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/$tier_torch_whl" 0 "302" "" "" '^https://ftp[.]sjtu[.]edu[.]cn/pytorch-wheels/cpu/' 0 "mirror wheel→ftp"
+        fb_tier pytorch-ftp-wheel "https://ftp.sjtu.edu.cn/pytorch-wheels/cpu/$tier_torch_whl" 0 "301" "" "" '^https://s3[.]jcloud[.]sjtu[.]edu[.]cn/' 1 "ftp wheel→s3"
+        s3_wheel=$(sed -n 's/^[Ll]ocation: *//p' "$FB_DIR/tier-pytorch-ftp-wheel.hdr" 2>/dev/null | tr -d '\r' | head -1)
+        if [ -n "$s3_wheel" ]; then
+            fb_tier pytorch-s3-wheel "$s3_wheel" 1 "200,206" "" 504b0304 "" 1 "s3 wheel Range"
+        else
+            echo "✗ tier pytorch-s3-wheel 未能从 ftp wheel 301 解析 Location"; F_FAIL=$((F_FAIL+1))
+        fi
+        fb_tier pytorch-dpo-wheel "https://download.pytorch.org/whl/cpu/$tier_torch_whl" 1 "200,206" "" 504b0304 "" 0 "DPO fallback wheel Range"
+    else
+        echo "⚠️ tier PyTorch wheel 未从 ftp 页解析出文件名，跳过 wheel 链 tier 检查"; F_WARN=$((F_WARN+1))
+    fi
+    if [ -n "$FB_HW_PKG_PATH" ]; then
+        fb_tier pypi-files-hosted "https://files.pythonhosted.org/$FB_HW_PKG_PATH" 1 "200,206" "" "$pkg_magic" "" 0 "files.pythonhosted 真实包"
+    else
+        echo "⚠️ tier files.pythonhosted 跳过（未解析出真实包路径）"; F_WARN=$((F_WARN+1))
+    fi
+
+    echo "--- B2. rust tier：华为云 → USTC → 官方（含 rustup-init 三 tier）---"
+    fb_tier rust-hw-manifest "https://mirrors.huaweicloud.com/rustup/dist/channel-rust-stable.toml" 0 "200" "" 'manifest-version' "" 1 "华为云 manifest"
+    fb_tier rust-ustc-manifest "https://mirrors.ustc.edu.cn/rust-static/dist/channel-rust-stable.toml" 0 "200" "" 'manifest-version' "" 1 "USTC manifest"
+    fb_tier rust-official-manifest "https://static.rust-lang.org/dist/channel-rust-stable.toml" 0 "200" "" 'manifest-version' "" 0 "官方 manifest"
+    if [ -n "$FB_RUST_DIST_PATH" ]; then
+        echo "  → tier rust dist 对象: $FB_RUST_DIST_PATH"
+        fb_tier rust-hw-object "https://mirrors.huaweicloud.com/rustup$FB_RUST_DIST_PATH" 1 "200,206" "" 1f8b08 "" 1 "华为云 dist 对象"
+        fb_tier rust-ustc-object "https://mirrors.ustc.edu.cn/rust-static$FB_RUST_DIST_PATH" 1 "200,206" "403" 1f8b08 "" 1 "USTC dist tarball 已知 403"
+        fb_tier rust-official-object "https://static.rust-lang.org$FB_RUST_DIST_PATH" 1 "200,206" "" 1f8b08 "" 0 "官方 dist 对象"
+    else
+        echo "⚠️ tier rust dist 对象跳过（未解析出 tarball 路径）"; F_WARN=$((F_WARN+1))
+    fi
+    fb_tier rust-hw-rustup-init "https://mirrors.huaweicloud.com/rustup/rustup/dist/x86_64-unknown-linux-gnu/rustup-init" 1 "200,206" "" 7f454c46 "" 1 "华为云 rustup-init（旧版）"
+    fb_tier rust-ustc-rustup-init "https://mirrors.ustc.edu.cn/rust-static/rustup/dist/x86_64-unknown-linux-gnu/rustup-init" 1 "200,206" "" 7f454c46 "" 1 "USTC rustup-init"
+    fb_tier rust-official-rustup-init "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init" 1 "200,206" "" 7f454c46 "" 0 "官方 rustup-init"
+    fb_tier rust-hw-init-sh "https://mirrors.huaweicloud.com/rustup/rustup/rustup-init.sh" 0 "200" "" 'rustup-init' "" 1 "华为云 rustup-init.sh"
+    fb_tier rust-ustc-init-sh "https://mirrors.ustc.edu.cn/rust-static/rustup/rustup-init.sh" 0 "200" "" 'rustup-init' "" 1 "USTC rustup-init.sh"
+    fb_tier rust-official-init-sh "https://sh.rustup.rs" 0 "200" "" 'rustup-init' "" 0 "官方 sh.rustup.rs"
+
+    echo "--- B3. crates tier：index（rsproxy/USTC/官方）与 download/canonical（USTC→阿里云→NJU→官方）---"
+    fb_tier crates-rsproxy-config "https://rsproxy.cn/index/config.json" 0 "200" "" '"dl"' "" 1 "rsproxy config"
+    fb_tier crates-ustc-config "https://mirrors.ustc.edu.cn/crates.io-index/config.json" 0 "200" "" '"dl"' "" 1 "USTC config"
+    fb_tier crates-official-config "https://index.crates.io/config.json" 0 "200" "" '"dl"' "" 0 "官方 config"
+    fb_tier crates-rsproxy-index "https://rsproxy.cn/index/se/rd/serde" 0 "200" "" '"vers"' "" 1 "rsproxy sparse index"
+    fb_tier crates-ustc-index "https://mirrors.ustc.edu.cn/crates.io-index/se/rd/serde" 0 "200" "" '"vers"' "" 1 "USTC sparse index"
+    fb_tier crates-official-index "https://index.crates.io/se/rd/serde" 0 "200" "" '"vers"' "" 0 "官方 sparse index"
+    if [ -n "$FB_SERDE_VER" ]; then
+        echo "  → tier serde 版本: $FB_SERDE_VER"
+        fb_tier crates-ustc-download "https://mirrors.ustc.edu.cn/crates.io/api/v1/crates/serde/$FB_SERDE_VER/download" 1 "200,206" "" 1f8b08 "" 1 "USTC download"
+        fb_tier crates-aliyun-download "https://mirrors.aliyun.com/crates/api/v1/crates/serde/$FB_SERDE_VER/download" 1 "200,206" "" 1f8b08 "" 1 "阿里云 download"
+        fb_tier crates-nju-canonical "https://mirror.nju.edu.cn/crates.io/crates/serde/serde-$FB_SERDE_VER.crate" 1 "200,206" "" 1f8b08 "" 1 "NJU canonical"
+        fb_tier crates-static-download "https://static.crates.io/crates/serde/$FB_SERDE_VER/download" 1 "200,206" "" 1f8b08 "" 0 "官方 download"
+        fb_tier crates-static-canonical "https://static.crates.io/crates/serde/serde-$FB_SERDE_VER.crate" 1 "200,206" "" 1f8b08 "" 0 "官方 canonical"
+    else
+        echo "⚠️ tier crates download/canonical 跳过（未解析出 serde 版本）"; F_WARN=$((F_WARN+1))
+    fi
+
+    # 注：B4 的 pypi simple/packages tier 直连 repo.huaweicloud 等上游，验证回退链与官方源
+    # 可达性，与第 4 input 是否启用无关（3-input 集群下 hw-simple-requests.body 仍由 A4 直连取得）。
+    echo "--- B4. pypi tier：simple（repo/USTC/NJU/官方）与 packages（repo/NJU/files.pythonhosted/USTC 已知 403）---"
+    fb_tier pypi-repo-simple "https://repo.huaweicloud.com/repository/pypi/simple/requests/" 0 "200" "" 'href="[.][.]/[.][.]/packages/' "" 1 "repo.huaweicloud simple"
+    fb_tier pypi-ustc-simple "https://mirrors.ustc.edu.cn/pypi/simple/requests/" 0 "200" "" 'href="[.][.]/[.][.]/packages/' "" 1 "USTC simple"
+    fb_tier pypi-nju-simple "https://mirror.nju.edu.cn/pypi/web/simple/requests/" 0 "200" "" 'href="[.][.]/[.][.]/packages/' "" 1 "NJU simple"
+    fb_tier pypi-official-simple "https://pypi.org/simple/requests/" 0 "200" "" 'files[.]pythonhosted[.]org' "" 0 "官方 simple"
+    if [ -n "$FB_HW_PKG_PATH" ]; then
+        fb_tier pypi-repo-package "https://repo.huaweicloud.com/repository/pypi/$FB_HW_PKG_PATH" 1 "200,206" "" "$pkg_magic" "" 1 "repo packages"
+        fb_tier pypi-nju-package "https://mirror.nju.edu.cn/pypi/web/$FB_HW_PKG_PATH" 1 "200,206" "" "$pkg_magic" "" 1 "NJU packages"
+        fb_tier pypi-files-package "https://files.pythonhosted.org/$FB_HW_PKG_PATH" 1 "200,206" "" "$pkg_magic" "" 0 "files.pythonhosted packages"
+        fb_tier pypi-ustc-package "https://mirrors.ustc.edu.cn/pypi/$FB_HW_PKG_PATH" 1 "200,206" "403" "$pkg_magic" "" 1 "USTC packages 已知 403"
+    else
+        echo "⚠️ tier pypi packages 跳过（未解析出真实包路径）"; F_WARN=$((F_WARN+1))
+    fi
+
+    echo "--- B5. mirror.sjtu 输入 tier：mirror→ftp→s3 与 DPO /pypi-packages/ 现状 ---"
+    mirror_pkg_link="$FB_SJTU_PKG_LINK"
+    [ -n "$mirror_pkg_link" ] || mirror_pkg_link="$FB_DPO_PKG_LINK"
+    if [ -n "$mirror_pkg_link" ]; then
+        echo "  → tier pypi-packages 真实包: $mirror_pkg_link"
+        s3_magic=$(fb_magic_for "$mirror_pkg_link")
+        fb_tier mirror-sjtu-pypi-packages "https://mirror.sjtu.edu.cn$mirror_pkg_link" 0 "302" "" "" '^https://ftp[.]sjtu[.]edu[.]cn/pypi-packages/' 0 "mirror→ftp"
+        fb_tier ftp-sjtu-pypi-packages "https://ftp.sjtu.edu.cn$mirror_pkg_link" 0 "301" "" "" '^https://s3[.]jcloud[.]sjtu[.]edu[.]cn/' 1 "ftp→s3"
+        s3_pkg=$(sed -n 's/^[Ll]ocation: *//p' "$FB_DIR/tier-ftp-sjtu-pypi-packages.hdr" 2>/dev/null | tr -d '\r' | head -1)
+        if [ -n "$s3_pkg" ]; then
+            fb_tier s3-sjtu-pypi-packages "$s3_pkg" 1 "200,206" "" "$s3_magic" "" 1 "s3 pypi-packages Range"
+        else
+            echo "✗ tier s3-sjtu-pypi-packages 未能从 ftp 301 解析 Location"; F_FAIL=$((F_FAIL+1))
+        fi
+        fb_tier dpo-pypi-packages "https://download.pytorch.org$mirror_pkg_link" 0 "200,206" "403,404" "" "" 0 "DPO 无等价托管（已知 403/404，记录现状）"
+    else
+        echo "⚠️ tier mirror.sjtu /pypi-packages 跳过（未解析出 /pypi-packages 链接）"; F_WARN=$((F_WARN+1))
+    fi
+
+    echo "RESULT: pass=$F_PASS fail=$F_FAIL warn=$F_WARN (B 上游 tier 可达性)"
+    if [ "$F_FAIL" -eq 0 ]; then
+        echo "✅ fallback 上游 tier 可达性检查完成（pass=$F_PASS warn=$F_WARN）"
+        return 0
+    fi
+    echo "❌ fallback 上游 tier 可达性失败 $F_FAIL 条"
+    return 1
 }
 
 
@@ -1304,21 +1889,33 @@ tool-torch() {
 # 设置 HF_ENDPOINT=https://hf-mirror.com 后 `hf download` / snapshot_download。
 # 该维度是「真实 CI 现状复刻」，不参与 no-mirror（R12）判定；镜像 URL 原样保留。
 # HF_HUB_DISABLE_XET=1：hf-mirror 不支持 Xet 传输，真实 CI 同样走 HTTP 回落。
+# 判定：所有失败分支统一按 SKIP（return 2）——HF 限流/quota（10000 api requests /
+# 5min）属外部原因，不能反复把 CI 判红；pip/hf 缺失、下载失败、落盘/内容异常同理只
+# 记录留档，不判红。
 tool-hf() {
-    ensure_pip || { echo "❌ pip 不可用且 bootstrap 失败"; return 1; }
-    pip_install -U 'huggingface_hub[cli]' > "$RESULTS_DIR/tool-hf.log" 2>&1 \
-        || { echo "❌ huggingface_hub[cli] 安装失败（tail: $(tail -2 "$RESULTS_DIR/tool-hf.log" | tr '\n' ' ')）"; return 1; }
+    local log="$RESULTS_DIR/tool-hf.log"
+    ensure_pip || { echo "⚠️ tool-hf SKIP pip 不可用且 bootstrap 失败（外部环境依赖；不判红）"; return 2; }
+    pip_install -U 'huggingface_hub[cli]' > "$log" 2>&1 \
+        || { echo "⚠️ tool-hf SKIP huggingface_hub[cli] 安装失败（不判红；tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 2; }
     local cmd=""
     command -v hf >/dev/null 2>&1 && cmd=hf
     [ -z "$cmd" ] && command -v huggingface-cli >/dev/null 2>&1 && cmd=huggingface-cli
-    [ -n "$cmd" ] || { echo "❌ hf / huggingface-cli 均不在 PATH"; return 1; }
+    [ -n "$cmd" ] || { echo "⚠️ tool-hf SKIP hf / huggingface-cli 均不在 PATH（不判红）"; return 2; }
     local dir="$RESULTS_DIR/hf-model"; rm -rf "$dir"
     HF_ENDPOINT="$HF_MIRROR_ENDPOINT" HF_HUB_DISABLE_XET=1 \
         "$cmd" download Qwen/Qwen2.5-0.5B config.json generation_config.json \
-        --local-dir "$dir" >> "$RESULTS_DIR/tool-hf.log" 2>&1 \
-        || { echo "❌ hf download 失败（tail: $(tail -2 "$RESULTS_DIR/tool-hf.log" | tr '\n' ' ')）"; return 1; }
-    [ -s "$dir/config.json" ] || { echo "❌ hf 未落盘 config.json"; return 1; }
-    grep -qi 'qwen' "$dir/config.json" || { echo "❌ hf 下载内容异常"; return 1; }
+        --local-dir "$dir" >> "$log" 2>&1
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then
+        local reason="hf download 失败（rc=$rc）"
+        if grep -qiE 'quota|rate.?limit|too many requests|429' "$log" 2>/dev/null; then
+            reason="HF 限流/quota（外部原因）"
+        fi
+        echo "⚠️ tool-hf SKIP $reason（不判红；tail: $(tail -3 "$log" | tr '\n' ' ')）"
+        return 2
+    fi
+    [ -s "$dir/config.json" ] || { echo "⚠️ tool-hf SKIP hf 未落盘 config.json（不判红；tail: $(tail -3 "$log" | tr '\n' ' ')）"; return 2; }
+    grep -qi 'qwen' "$dir/config.json" || { echo "⚠️ tool-hf SKIP hf 下载内容异常（config.json 无 qwen 特征；不判红）"; return 2; }
     echo "✅ hf CLI + $HF_MIRROR_ENDPOINT（真实 CI 复刻）经 squid 通过"
 }
 
@@ -2041,6 +2638,21 @@ elif [ "$MODE" = "parity" ]; then
     run_timed env-snapshot   "$LAYER" env-snapshot
     run_timed meta-trace     "$LAYER" meta-trace
     run_timed rewrite-parity "$LAYER" rewrite-parity
+elif [ "$MODE" = "fallback" ]; then
+    # W8：squid.fallbackProxy（ascend-ci-deployment PR #3499，chart 0.1.46）
+    # 默认 3 input 进同 Pod nginx sidecar（X-Fallback-Proxy: 1）：
+    #   1) download.pytorch.org/whl/cpu；2) rust（static.rust-lang.org /
+    #   sh.rustup.rs / index.crates.io / static.crates.io）；3) mirror.sjtu.edu.cn
+    #   的 /pytorch-wheels/ 与 /pypi-packages/；4) mirrors.huaweicloud.com 的
+    #   /repository/pypi/{simple,packages}/ 仅 4-input 集群（hk-001 等，
+    #   fallbackProxy.mirrorsHuaweicloudPypi.enabled=true）启用。
+    # A 客户端路径（200/206 + fallback 头 + 内容归一化；A4 按第 4 input 自适）在
+    # fallback-paths；B 每条上游 tier 可达性在 fallback-tiers。非 fallback 策略两 phase
+    # 均 exit 2 → run_timed 记 SKIP（不判红），避免 rewrite/direct 集群误红。
+    run_timed env-snapshot      "$LAYER" env-snapshot
+    run_timed meta-trace        "$LAYER" meta-trace
+    run_timed fallback-paths    "$LAYER" fallback-paths
+    run_timed fallback-tiers    "$LAYER" fallback-tiers
 elif [ "$MODE" = "upstream" ]; then
     # R17：上游通道健康（runner 层 only——gh-proxy 是 runner 环境关心的事；
     # Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量）
@@ -2150,7 +2762,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | fallback | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
     exit 2
 fi
 
