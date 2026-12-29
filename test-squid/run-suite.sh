@@ -24,6 +24,9 @@
 #                      mirrors.huaweicloud pypi；客户端路径 200/206 + X-Fallback-Proxy: 1
 #                      + 内容归一化 + 上游 tier 可达性；A4 按探测自适应；非 fallback
 #                      策略整阶段 SKIP）
+#       hw-install  —— mirrors.huaweicloud.com pypi 安装（W10：仅 4-input 集群
+#                      hk-001 等启用第 4 input；经 squid 真实 pip install + 包对象
+#                      sha256；3-input 集群自适应探测无 X-Fallback-Proxy → exit 2 SKIP）
 #
 # 用法：
 #   bash test-squid/run-suite.sh --mode function
@@ -1520,6 +1523,323 @@ fallback-tiers() {
 
 
 
+# =============================================================================
+# hw-install 组（mirrors.huaweicloud.com pypi 安装，W10）
+#
+# 被验证系统：squid.fallbackProxy 第 4 个 input（ascend-ci-deployment PR #3499，
+# chart 0.1.46；仅 hk-001 等 4-input 集群开启
+# squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled，默认 false）：
+#   mirrors.huaweicloud.com 的 /repository/pypi/simple/ 与 /repository/pypi/packages/
+# 经 squid fallback peer → 同 Pod nginx sidecar（无缓存，响应带 X-Fallback-Proxy: 1）。
+# hk-001 profile=hk（official-first）回退链（live fallback-proxy-nginx-conf）：
+#   simple   : repo.huaweicloud → pypi.org → USTC → NJU
+#   packages : repo.huaweicloud → files.pythonhosted → NJU
+# 3-input 集群（gy-006 等）未接管该 host：探测无 X-Fallback-Proxy: 1 → 整阶段
+# exit 2 SKIP（不判红），避免在非 4-input 集群上误红。
+#
+# 判定（4-input 集群）：
+#   1) 自适应探测：经 squid 请求 simple/requests（时间戳 cache-buster +
+#      Cache-Control: no-cache）必须 200 + X-Fallback-Proxy: 1；无该头 → SKIP。
+#   2) simple 页 200 + fallback 头 + 含 ../../packages/ 链接；从页内解析一个真实
+#      requests 包文件（wheel 优先；按 data-requires-python 过滤当前 Python 版本，
+#      取最高稳定版本）→ 经 squid 取 mirrors.huaweicloud.com/repository/pypi/
+#      <packages path> → 200/206 + fallback 头 + 内容 sha256 == href 的 #sha256=
+#      （防止旧缓存/镜像错配误绿）。
+#   3) 真实安装：临时 venv（python3 -m venv；ensurepip 缺失时回退
+#      --without-pip --system-site-packages + 系统 pip），
+#      pip install --no-cache-dir --disable-pip-version-check --no-input \
+#        --index-url https://mirrors.huaweicloud.com/repository/pypi/simple/ \
+#        requests==<ver>
+#      复用 runner 注入的 HTTP(S)_PROXY + PIP_CERT/REQUESTS_CA_BUNDLE/SSL_CERT_FILE
+#      （不额外 --trusted-host）；安装后 import requests 并核对 __version__。
+#   4) 可选 fallback 链：从 PyPI 最新包 RSS（https://pypi.org/rss/packages.xml）
+#      找「华为云 simple 404、pypi.org 有」的新包，经 squid 请求 mirrors.huaweicloud
+#      的 simple，断言 200 + X-Fallback-Proxy: 1 + 内容为 files.pythonhosted 链接
+#      （侧车回退到 pypi.org）；找不到/外部不可达记 WARN，不判红（不改集群配置）。
+#
+# 退出码：0=PASS；1=FAIL（4-input 断言失败）；2=SKIP（非 4-input 集群，不判红）。
+# 证据：artifact test-squid-hw-install 的 hw-install.phase.log、hw-install.log、
+#       hw-install/ 下的响应头/正文/包文件/venv 日志与 pip-install.log。
+# =============================================================================
+
+HW_PASS=0; HW_FAIL=0; HW_WARN=0; HW_SKIP=0
+
+hw_ok()   { HW_PASS=$((HW_PASS+1)); echo "✅ $*"; }
+hw_fail() { HW_FAIL=$((HW_FAIL+1)); echo "❌ $*"; }
+hw_warn() { HW_WARN=$((HW_WARN+1)); echo "⚠️ $*"; }
+
+hw_fetch() {  # hw_fetch <hdr> <body> <url> <no_cache:0|1> [range:0|1] —— 不跟随 3xx，失败重试 3 次
+    local hdr=$1 body=$2 url=$3 nocache=${4:-0} userange=${5:-0} attempt code
+    local -a args=(-sS --max-time 120 -D "$hdr" -o "$body" -w '%{http_code}')
+    [ "$userange" = 1 ] && args+=(-r 0-10)
+    [ "$nocache" = 1 ] && args+=(-H 'Cache-Control: no-cache')
+    rm -f "$hdr" "$body"
+    for attempt in 1 2 3; do
+        code=$(curl "${args[@]}" "$url" 2>>"$HW_LOG")
+        [ -n "$code" ] || code=000
+        case "$code" in
+            000|502|503|504) [ "$attempt" -lt 3 ] && { sleep 2; continue; } ;;
+        esac
+        break
+    done
+    printf '%s' "$code"
+}
+
+hw_parse_simple() {  # hw_parse_simple <simple body> <pkg> <python version> → version<TAB>path<TAB>filename<TAB>sha256
+    python3 - "$1" "$2" "$3" <<'PY'
+import re
+import sys
+
+body = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+try:
+    pyver = tuple(int(x) for x in sys.argv[3].split(".")[:3])
+except ValueError:
+    pyver = (0, 0, 0)
+
+
+def req_ok(spec):
+    """简单解析 data-requires-python（>=3.10,<4 等）；无法解析的约束按兼容处理。"""
+    if not spec:
+        return True
+    for part in spec.split(","):
+        part = part.strip()
+        m = re.match(r"^(>=|<=|==|!=|>|<)\s*(\d+(?:\.\d+)*)$", part)
+        if not m:
+            continue
+        op = m.group(1)
+        v = tuple(int(x) for x in m.group(2).split("."))
+        v = v + (0,) * (3 - len(v))
+        cur = pyver + (0,) * (3 - len(pyver))
+        if op == ">=" and not cur >= v:
+            return False
+        if op == ">" and not cur > v:
+            return False
+        if op == "<=" and not cur <= v:
+            return False
+        if op == "<" and not cur < v:
+            return False
+        if op == "==" and not cur[: len(v)] == v:
+            return False
+        if op == "!=" and cur[: len(v)] == v:
+            return False
+    return True
+
+
+def version_of(filename):
+    if filename.endswith(".whl"):
+        parts = filename[:-4].split("-")
+        return parts[1] if len(parts) >= 2 else ""
+    for suffix in (".tar.gz", ".tgz", ".zip"):
+        if filename.endswith(suffix):
+            stem = filename[: -len(suffix)]
+            return stem.rsplit("-", 1)[1] if "-" in stem else ""
+    return ""
+
+
+def vkey(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+
+
+cands = []
+for m in re.finditer(r'<a\s+([^>]*?)href="([^"]+)"([^>]*)>(.*?)</a>', body, re.S | re.I):
+    attrs = m.group(1) + " " + m.group(3)
+    href = m.group(2)
+    if not href.startswith("../../packages/"):
+        continue
+    req = ""
+    rm = re.search(r'data-requires-python="([^"]*)"', attrs)
+    if rm:
+        req = rm.group(1)
+    path = href.split("#", 1)[0].replace("../../", "", 1)
+    filename = path.rsplit("/", 1)[-1]
+    version = version_of(filename)
+    # 只取纯数字稳定版本（跳过 dev/a/b/rc/post 等），并过滤 Requires-Python 不兼容项
+    if not version or not re.match(r"^\d+(?:\.\d+)*$", version):
+        continue
+    if not req_ok(req):
+        continue
+    sm = re.search(r"#sha256=([0-9a-fA-F]{64})", href)
+    sha = sm.group(1).lower() if sm else ""
+    is_wheel = 1 if filename.endswith(".whl") else 0
+    cands.append((is_wheel, vkey(version), version, path, filename, sha))
+
+if not cands:
+    print("")
+    sys.exit(0)
+# wheel 优先；同类型按版本降序（版本号相同按路径稳定排序）
+cands.sort(key=lambda c: (c[0], c[1], c[3]), reverse=True)
+_, _, version, path, filename, sha = cands[0]
+print(f"{version}\t{path}\t{filename}\t{sha}")
+PY
+}
+
+hw_fallback_chain() {  # 可选：验证「华为云 simple 404 → 侧车回退 pypi.org」，找不到记 WARN
+    local rss="$HW_DIR/pypi-newest.xml" rss_code stamp name cand_url cand_code cand_fbh direct_code found=""
+    rss_code=$(hw_fetch "$HW_DIR/pypi-newest.hdr" "$rss" "https://pypi.org/rss/packages.xml" 1)
+    if [ "$rss_code" != "200" ]; then
+        hw_warn "fallback-chain SKIP：PyPI 最新包 RSS 不可用（GET=$rss_code），不判红"
+        return 0
+    fi
+    local -a names=()
+    mapfile -t names < <(grep -oE 'https://pypi[.]org/project/[^/]+/' "$rss" 2>/dev/null | sed 's|https://pypi[.]org/project/||; s|/$||' | head -10)
+    if [ "${#names[@]}" -eq 0 ]; then
+        hw_warn "fallback-chain SKIP：RSS 未解析出包名，不判红"
+        return 0
+    fi
+    stamp=$(date +%s)
+    for name in "${names[@]}"; do
+        cand_url="https://mirrors.huaweicloud.com/repository/pypi/simple/$name/?hw_fb=$stamp"
+        cand_code=$(hw_fetch "$HW_DIR/fb-$name.hdr" "$HW_DIR/fb-$name.body" "$cand_url" 1)
+        cand_fbh=$(fb_hdr_fallback "$HW_DIR/fb-$name.hdr")
+        if [ "$cand_code" != "200" ] || ! fb_hdr_has_fallback "$HW_DIR/fb-$name.hdr"; then
+            continue
+        fi
+        if ! grep -q 'files[.]pythonhosted[.]org' "$HW_DIR/fb-$name.body" 2>/dev/null; then
+            continue
+        fi
+        # 直接问 repo.huaweicloud：确认该包在华为云确实缺失（404/403），回退真实发生
+        direct_code=$(hw_fetch "$HW_DIR/fb-direct-$name.hdr" "$HW_DIR/fb-direct-$name.body" "https://repo.huaweicloud.com/repository/pypi/simple/$name/?hw_fb=$stamp" 1)
+        if [ "$direct_code" = "404" ] || [ "$direct_code" = "403" ]; then
+            found="$name"
+            hw_ok "fallback-chain：$name 在 repo.huaweicloud GET=$direct_code，侧车回退 pypi.org 成功（GET=200 + X-Fallback-Proxy: $cand_fbh + files.pythonhosted 链接）"
+            break
+        fi
+    done
+    if [ -z "$found" ]; then
+        hw_warn "fallback-chain SKIP：最新包样本（${#names[@]} 个）未命中「华为云 404 → pypi.org 200」组合（可能已同步或 RSS 变动），不判红"
+    fi
+    return 0
+}
+
+hw-install() {
+    HW_PASS=0; HW_FAIL=0; HW_WARN=0; HW_SKIP=0
+    HW_DIR="$RESULTS_DIR/hw-install"; mkdir -p "$HW_DIR"
+    HW_LOG="$RESULTS_DIR/hw-install.log"; : > "$HW_LOG"
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        hw_fail "无 python3，无法执行 mirrors.huaweicloud pypi 安装用例"
+        echo "RESULT: pass=$HW_PASS fail=$HW_FAIL warn=$HW_WARN skip=$HW_SKIP"
+        return 1
+    fi
+
+    echo "--- W10.1 4-input 自适应探测：mirrors.huaweicloud.com pypi simple ---"
+    local stamp probe_url probe_code probe_fbh probe_cs
+    stamp=$(date +%s)
+    probe_url="https://mirrors.huaweicloud.com/repository/pypi/simple/requests/?hw_install=$stamp"
+    probe_code=$(hw_fetch "$HW_DIR/probe.hdr" "$HW_DIR/probe.body" "$probe_url" 1)
+    probe_fbh=$(fb_hdr_fallback "$HW_DIR/probe.hdr")
+    probe_cs=$(fb_hdr_cache_status "$HW_DIR/probe.hdr")
+    echo "  GET=$probe_code fb=$probe_fbh cache=${probe_cs:-无} url=$probe_url"
+    if ! fb_hdr_has_fallback "$HW_DIR/probe.hdr"; then
+        echo "⏭️ mirrors.huaweicloud pypi 安装用例 SKIP：simple 探测无 X-Fallback-Proxy: 1"
+        echo "   GET=$probe_code fb=$probe_fbh cache=${probe_cs:-无} url=$probe_url"
+        echo "   第 4 个 input 仅 4-input 集群（hk-001 等，squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled=true）启用；"
+        echo "   3-input 集群（gy-006 等）未接管该 host，整阶段 exit 2 SKIP（不判红）。"
+        echo "   若本应跑在 hk-001，请检查集群 chart 0.1.46+ / 第 4 input 开关 / fallback-proxy sidecar。"
+        echo "RESULT: SKIP（非 4-input 集群，不判红）"
+        return 2
+    fi
+    if [ "$probe_code" != "200" ]; then
+        hw_fail "hw-simple-probe GET=$probe_code 期望=200（已见 X-Fallback-Proxy: $probe_fbh；4-input 集群 simple 页异常）url=$probe_url"
+        echo "RESULT: pass=$HW_PASS fail=$HW_FAIL warn=$HW_WARN skip=$HW_SKIP"
+        return 1
+    fi
+    hw_ok "hw-simple-probe GET=$probe_code fb=$probe_fbh cache=${probe_cs:-无}（4-input 集群，第 4 input 已启用）"
+
+    echo "--- W10.2 simple 页断言 + 真实包对象 sha256 ---"
+    if grep -qE 'href="[.][.]/[.][.]/packages/' "$HW_DIR/probe.body" 2>/dev/null; then
+        hw_ok "hw-simple-page 含 ../../packages/ 链接（$(wc -c < "$HW_DIR/probe.body" | tr -d ' ')B）"
+    else
+        hw_fail "hw-simple-page 缺 ../../packages/ 链接（body=$(wc -c < "$HW_DIR/probe.body" | tr -d ' ')B；可能被回退到 pypi.org 或镜像格式变化）"
+    fi
+
+    local pyver parsed ver path filename want_sha obj_url obj_code obj_fbh obj_got
+    pyver=$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)
+    parsed=$(hw_parse_simple "$HW_DIR/probe.body" requests "$pyver")
+    if [ -z "$parsed" ]; then
+        hw_fail "无法从 simple 页解析出兼容 Python $pyver 的 requests 包文件（wheel/sdist）"
+        echo "RESULT: pass=$HW_PASS fail=$HW_FAIL warn=$HW_WARN skip=$HW_SKIP"
+        return 1
+    fi
+    IFS=$'\t' read -r ver path filename want_sha <<< "$parsed"
+    echo "  → 解析到 requests==$ver 文件: $filename（path=$path，sha256=${want_sha:-无}）"
+    if [ -z "$want_sha" ]; then
+        hw_fail "simple 页 href 缺 #sha256= 摘要，无法做内容一致性校验（$filename）"
+    else
+        obj_url="https://mirrors.huaweicloud.com/repository/pypi/$path"
+        obj_code=$(hw_fetch "$HW_DIR/pkg.hdr" "$HW_DIR/pkg.bin" "$obj_url" 0)
+        obj_fbh=$(fb_hdr_fallback "$HW_DIR/pkg.hdr")
+        if [ "$obj_code" != "200" ] && [ "$obj_code" != "206" ]; then
+            hw_fail "hw-package GET=$obj_code 期望=200/206 fb=$obj_fbh url=$obj_url"
+        elif ! fb_hdr_has_fallback "$HW_DIR/pkg.hdr"; then
+            hw_fail "hw-package GET=$obj_code 缺 X-Fallback-Proxy: 1（fb=$obj_fbh）url=$obj_url"
+        else
+            obj_got=$(sha256_of "$HW_DIR/pkg.bin")
+            if [ -n "$obj_got" ] && [ "$obj_got" = "$want_sha" ]; then
+                hw_ok "hw-package GET=$obj_code fb=$obj_fbh sha256=$obj_got == simple #sha256（$filename）"
+            else
+                hw_fail "hw-package sha256 不一致：got=${obj_got:-<空>} want=$want_sha（$filename）"
+            fi
+        fi
+    fi
+
+    echo "--- W10.3 真实 pip 安装（临时 venv，index-url=mirrors.huaweicloud pypi simple）---"
+    # venv 放在 results 目录之外，避免 artifact 上传整棵 venv（日志仍在 $HW_DIR）
+    local venv="${TMPDIR:-/tmp}/test-squid-hw-venv" venv_sys=0 pip_log pip_rc got_ver
+    rm -rf "$venv"
+    ensure_pip >/dev/null 2>&1 || true
+    if ! python3 -m venv "$venv" > "$HW_DIR/venv.log" 2>&1; then
+        echo "  ℹ️ python3 -m venv 失败（tail: $(tail -2 "$HW_DIR/venv.log" | tr '\n' ' ')）；回退 --without-pip --system-site-packages + 系统 pip"
+        rm -rf "$venv"
+        if python3 -m venv --without-pip --system-site-packages "$venv" >> "$HW_DIR/venv.log" 2>&1; then
+            venv_sys=1
+        fi
+    fi
+    if [ ! -x "$venv/bin/python" ] || ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
+        ensure_pip >/dev/null 2>&1 || true
+    fi
+    if [ ! -x "$venv/bin/python" ] || ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
+        hw_fail "临时 venv/pip 不可用（venv.log tail: $(tail -2 "$HW_DIR/venv.log" | tr '\n' ' ')）"
+        echo "RESULT: pass=$HW_PASS fail=$HW_FAIL warn=$HW_WARN skip=$HW_SKIP"
+        return 1
+    fi
+    echo "  venv: $("$venv/bin/python" --version 2>&1) / $("$venv/bin/python" -m pip --version 2>&1 | head -1)"
+    pip_log="$HW_DIR/pip-install.log"
+    local -a pip_args=(install --no-cache-dir --disable-pip-version-check --no-input --index-url https://mirrors.huaweicloud.com/repository/pypi/simple/)
+    [ "$venv_sys" = 1 ] && pip_args+=(--ignore-installed)
+    pip_rc=0
+    "$venv/bin/python" -m pip "${pip_args[@]}" "requests==$ver" > "$pip_log" 2>&1 || pip_rc=$?
+    if [ "$pip_rc" -ne 0 ]; then
+        hw_fail "pip install requests==$ver 失败 rc=$pip_rc（tail: $(tail -3 "$pip_log" | tr '\n' ' ')）"
+    else
+        echo "  pip install 成功，关键行："
+        grep -aE 'Looking in indexes|Collecting |Downloading |Installing collected|Successfully installed' "$pip_log" | sed 's/^/    /' | tail -20
+        if grep -qE 'Looking in indexes:.*mirrors[.]huaweicloud[.]com/repository/pypi/simple' "$pip_log"; then
+            hw_ok "pip 使用 mirrors.huaweicloud index（日志确认）"
+        else
+            hw_fail "pip 日志未见 mirrors.huaweicloud index 行（可能被 pip 配置覆盖）"
+        fi
+        got_ver=$("$venv/bin/python" -c 'import requests; print(requests.__version__)' 2>"$HW_DIR/import.err") || true
+        if [ "$got_ver" = "$ver" ]; then
+            hw_ok "pip install requests==$ver + import 成功（requests.__version__=$got_ver）"
+        else
+            hw_fail "pip install 后 import/version 校验失败：got='${got_ver:-<空>}' want='$ver'（$(tail -2 "$HW_DIR/import.err" | tr '\n' ' ')）"
+        fi
+    fi
+
+    echo "--- W10.4 可选：第 4 input 回退链（华为云 simple 404 → pypi.org）---"
+    hw_fallback_chain || true
+
+    echo "RESULT: pass=$HW_PASS fail=$HW_FAIL warn=$HW_WARN skip=$HW_SKIP"
+    if [ "$HW_FAIL" -eq 0 ]; then
+        echo "✅ mirrors.huaweicloud pypi 安装验证通过（pass=$HW_PASS warn=$HW_WARN）"
+        return 0
+    fi
+    echo "❌ mirrors.huaweicloud pypi 安装验证失败 $HW_FAIL 条"
+    return 1
+}
+
+
 # pip 真实下载 + 安装 + import 验证（pypi 经 squid）
 tool-pip() {
     ensure_pip || { echo "❌ pip 不可用且 bootstrap 失败"; return 1; }
@@ -2653,6 +2973,18 @@ elif [ "$MODE" = "fallback" ]; then
     run_timed meta-trace        "$LAYER" meta-trace
     run_timed fallback-paths    "$LAYER" fallback-paths
     run_timed fallback-tiers    "$LAYER" fallback-tiers
+elif [ "$MODE" = "hw-install" ]; then
+    # W10：mirrors.huaweicloud.com pypi 安装（仅 4-input 集群，hk-001）
+    # 第 4 个 input（fallbackProxy.mirrorsHuaweicloudPypi.enabled=true）：
+    # mirrors.huaweicloud.com/repository/pypi/{simple,packages}/ 经 squid fallback
+    # peer → 同 Pod nginx sidecar（hk-001 profile=hk official-first：simple
+    # repo.huaweicloud → pypi.org → USTC → NJU；packages repo.huaweicloud →
+    # files.pythonhosted → NJU）。阶段内先做 cache-buster 自适应探测：无
+    # X-Fallback-Proxy: 1（3-input 集群 gy-006 等）→ 明确 SKIP（exit 2，不判红）；
+    # 4-input 才继续 simple/包对象 sha256/真实 venv pip install/可选回退链。
+    run_timed env-snapshot      "$LAYER" env-snapshot
+    run_timed meta-trace        "$LAYER" meta-trace
+    run_timed hw-install        "$LAYER" hw-install
 elif [ "$MODE" = "upstream" ]; then
     # R17：上游通道健康（runner 层 only——gh-proxy 是 runner 环境关心的事；
     # Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量）
@@ -2762,7 +3094,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | fallback | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | fallback | hw-install | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash）" >&2
     exit 2
 fi
 

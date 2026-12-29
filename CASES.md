@@ -84,6 +84,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
 | W8 | squid.fallbackProxy 回退 input URL 是否全路径回退成功（默认 3 input；hk-001 等 4-input 集群另含 mirrors.huaweicloud pypi；客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；A4 按第 4 input 探测自适应（4-input 正向 header+真实包，3-input 负向直连 200 无头）；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；非 fallback 策略整阶段 SKIP |
+| W10 | mirrors.huaweicloud.com pypi 是否可经 squid 第 4 input 在 4-input 集群（hk-001）真实安装 | `run-suite.sh --mode hw-install`（phase `hw-install`） | test-squid / hw-install | 仅 `workflow_dispatch` 且 `only` 含 `w10`/`hw-install`（单跑 `only=hw-install`） | 4-input：simple 200 + `X-Fallback-Proxy: 1` + `../../packages/`；包对象 200/206 + fallback 头 + sha256 == href `#sha256=`；临时 venv `pip install requests==<ver>` 成功且 import/版本一致；3-input 集群探测无 fallback 头 → 明确 SKIP（exit 2，不判红）；可选 fallback 链（华为云 simple 404 → pypi.org）找不到记 WARN |
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP；`tool-hf` 失败亦记 SKIP，见 tools 组） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
@@ -292,6 +293,46 @@ DPO `/pypi-packages/` 403/404）记 WARN；预期 200/206 却返回异常业务�
 故障注入边界：本用例不杀主 tier；「主 tier 失败 → 回退下一级」由 chart 侧
 `tests/test_squid_source_fallback.py` 与 PR #3499 记录的本地强制失败注入验证；集成层负责
 证明全部客户端路径端到端成功 + 全部 tier 上游 URL 真实可达。
+
+### hw-install 组（mirrors.huaweicloud pypi 安装，W10，仅 4-input 集群）
+
+被验证系统：`squid.fallbackProxy` 第 4 个 input（PR #3499 / chart 0.1.46，仅 hk-001 等
+4-input 集群开启 `squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled`，默认 false）：
+`mirrors.huaweicloud.com` 的 `/repository/pypi/simple/` 与 `/repository/pypi/packages/`
+经 squid fallback peer → 同 Pod nginx sidecar（无缓存，响应带 `X-Fallback-Proxy: 1`）。
+hk-001 `profile: hk`（official-first）回退链（live `fallback-proxy-nginx-conf`）：
+
+- simple：`repo.huaweicloud → pypi.org → USTC → NJU`；
+- packages：`repo.huaweicloud → files.pythonhosted → NJU`（USTC `/pypi/packages/` 恒 403，不入链）。
+
+3-input 集群（gy-006 等）未接管该 host。用例先做 cache-buster 自适应探测：经 squid 请求
+`https://mirrors.huaweicloud.com/repository/pypi/simple/requests/?hw_install=<ts>`
+（`Cache-Control: no-cache`），**有 `X-Fallback-Proxy: 1` 才继续；无该头 → 输出明确
+SKIP（`exit 2`，run_timed 记 SKIP、job 绿，不判红）**。workflow job 只在
+`workflow_dispatch` 且 `only` 含 `w10`/`hw-install` 时运行，PR 事件不跑（避免在 gy-006
+等 3-input 集群上无意义执行）。
+
+4-input 判定（`hw-install` 单 phase，一行 timings）：
+
+| 检查点 | 判定 |
+|---|---|
+| simple 自适应探测 | GET 200 + `X-Fallback-Proxy: 1`；无该头 → 整阶段 exit 2 SKIP |
+| simple 页 | 200 + fallback 头 + 含 `href="../../packages/..."` 链接 |
+| 真实包对象 | 从 simple 页解析一个真实 `requests` 包文件（wheel 优先；按 `data-requires-python` 过滤当前 Python 版本，取最高稳定版本）→ 经 squid 取 `https://mirrors.huaweicloud.com/repository/pypi/<packages path>` → 200/206 + `X-Fallback-Proxy: 1` + 内容 sha256 == href 的 `#sha256=`（防旧缓存/镜像错配误绿） |
+| 真实安装 | 临时 venv（`python3 -m venv`；ensurepip 缺失时回退 `--without-pip --system-site-packages` + 系统 pip）；`pip install --no-cache-dir --disable-pip-version-check --no-input --index-url https://mirrors.huaweicloud.com/repository/pypi/simple/ requests==<ver>`；复用 runner 注入的 `HTTP(S)_PROXY` + `PIP_CERT`/`REQUESTS_CA_BUNDLE`/`SSL_CERT_FILE`，不额外 `--trusted-host`；安装后 `import requests` 且 `__version__` 与请求版本一致 |
+| 可选 fallback 链 | 从 PyPI 最新包 RSS（`https://pypi.org/rss/packages.xml`）找「华为云 simple 404、pypi.org 有」的新包，验证侧车回退到 pypi.org（200 + fallback 头 + `files.pythonhosted.org` 链接）；找不到/外部不可达记 WARN，不判红；不改集群配置构造回退 |
+
+已知 WARN / 限制：
+
+- 华为云镜像对新包同步很快（2026-12-29 实测 RSS 前 40 个新包在 `repo.huaweicloud.com` 均为
+  200），`fallback-chain` 可能长期找不到「404 → pypi.org」样本，记 WARN 不判红；
+- 版本从 simple 页动态选（按 `data-requires-python` 过滤），若上游 `requests` 未来提高
+  Python 下限或移除 wheel，可能解析不到兼容文件 → 判红，届时需调整包名/固定版本；
+- 真实安装依赖 runner 注入的代理与 CA；未额外 `--trusted-host`，若 runner 注入缺失会
+  直接失败（属环境问题，不是镜像链问题）。
+
+证据：artifact `test-squid-hw-install` 的 `hw-install.phase.log`、`hw-install.log` 与
+`hw-install/` 下的 `probe.hdr/body`、`pkg.hdr/bin`、`pip-install.log`、`venv.log` 等。
 
 ### tools 组（真实工具链 e2e：no-mirror 移植 + 上游仓库 CI 现状复刻）
 
