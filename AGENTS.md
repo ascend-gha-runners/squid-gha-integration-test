@@ -294,6 +294,12 @@ gh run view --job <job_id> --repo ascend-gha-runners/squid-gha-integration-test 
   - `origin-*.log` —— mock origin 日志（仅 vllm 组）
 - **判定口径**：TSV 里任一 FAIL → 套件非零退出 → job 红；`⚠️` 仅记录数据不影响结论；`tool-hf` 已知外部 HF 限流：失败记 SKIP（exit 2）不判红
 
+## 四点五、fallback 模型与验证（M1 / W12）
+
+- **M1 `fallback-model`（PR 必跑，`ubuntu-latest`，纯 Python 3 stdlib、零网络/helm/pip）**：解析 `test-squid/fallback-model/facts/snapshot.json`（由 `extract.py` 从 ascend-ci-deployment PR #3654 渲染的派生语义 facts）跑 hard invariants/2^n/状态/链接/companion/缓存/helper + 13 项变异；report/artifact `/tmp/test-squid-results/fallback-model/`；单跑 `only=m1` / `only=fallback-model`。维护/刷新/扩展见 `test-squid/fallback-model/README.md` 与 `.trae/skills/squid-fallback-model/SKILL.md`。
+- **W12 `fallback-e2e`（手动，仅 `workflow_dispatch` 且 `only=w12` / `only=fallback-e2e`）**：`test-squid/repro-fallback-e2e.sh` 经 squid 做 index/#sha256/对象/PEP658 metadata/外链闭包/跨 tier hash/pip/uv 抽样；需注入 squid 的 runner（默认 gy-006）；**ubuntu-latest 不适用**；不新增 workflow_dispatch input。
+- 与 W8/W9/W10/W11 分工：M1 不重复其已覆盖断言；已知缺口登记于 `declared/expectations.json` 的 residual allowlist（reason/tracking）。
+
 ## 五、本地冒烟（可选，改脚本后先自测）
 
 ```bash

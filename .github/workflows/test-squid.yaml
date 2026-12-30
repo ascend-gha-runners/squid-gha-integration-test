@@ -39,6 +39,10 @@
 #                  （lfs-cdn × file-cdn 两域跨签名复用 + 同名替换一致性，
 #                  PR #2272 / issue #2260 回归守卫）
 #   summary     —— 拉回各 job 的 timings/probes，输出汇总表
+#   fallback-model —— 离线 fallback 模型检查（M1，PR 必跑，ubuntu-latest，纯 Python stdlib，
+#                  无 helm/pip/网络；解析 facts 跑不变量+矩阵+变异，见 test-squid/fallback-model/）
+#   fallback-e2e   —— 手动运行时 hash/消费者 oracle（W12，仅 workflow_dispatch only=w12/fallback-e2e；
+#                  需注入 squid 的 runner，默认 gy-006；不修改集群，网络问题记 WARN/SKIP）
 #
 # 用例编号（台账见 CASES.md「用例台账」）：每个 job 对应一个或多个编号，
 # workflow_dispatch 可用 `only` 白名单只跑其中几条（空=全跑，PR 事件全跑）：
@@ -46,6 +50,10 @@
 #   only=lfs-storeid       → 同上（job id）
 #   only=w8                → 只跑 fallbackProxy 回退代理（编号）
 #   only=fallback          → 同上（job id）
+#   only=m1                → 只跑离线 fallback 模型检查（编号）
+#   only=fallback-model    → 同上（job id）
+#   only=w12               → 只跑手动运行时 hash/消费者 oracle（编号，需 workflow_dispatch）
+#   only=fallback-e2e      → 同上（job id）
 #   only=k5,p7             → 两条一起
 # 编号规则：面+序号（P 代理基础 / K 缓存语义 / W 重写路由 / T 真实工具链 /
 # G git 服务 / B 构建网络 / O 运维探针），层级后缀 -r runner / -c CANN / -e openEuler。
@@ -378,6 +386,57 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: test-squid-fallback
+          path: /tmp/test-squid-results/
+          if-no-files-found: warn
+
+  fallback-model:
+    name: fallback 模型检查（M1，离线）
+    # PR 必跑；ubuntu-latest + Python 3 stdlib；不依赖 squid/gy-006/docker/helm/网络/pip。
+    # 模型事实由 ascend-ci-deployment PR #3654 本地 extract.py 生成（见 facts/SOURCE.md 与 README）。
+    # 编号 M1（W9/W10/W11 已被 open PR #59/#60/#62 占用；不新增 workflow_dispatch input）。
+    if: ${{ github.event_name == 'pull_request' || inputs.only == '' || contains(format(',{0},', inputs.only), ',m1,') || contains(format(',{0},', inputs.only), ',fallback-model,') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 fallback 模型检查（stdlib only）
+        run: python3 test-squid/fallback-model/check.py
+
+      - name: 写入 Step Summary
+        if: always()
+        run: |
+          if [ -f /tmp/test-squid-results/fallback-model/report.txt ]; then
+            { echo "## fallback 模型检查（M1）"; echo '~~~'; cat /tmp/test-squid-results/fallback-model/report.txt; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 上传证据
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-fallback-model
+          path: /tmp/test-squid-results/fallback-model/
+          if-no-files-found: warn
+
+  fallback-e2e:
+    name: fallback 运行时 hash/消费者 oracle（W12，手动）
+    # 仅 workflow_dispatch 且 only 显式命中 w12/fallback-e2e 时运行（不新增 input）。
+    # 需要注入 squid 的 runner（默认 inputs.runner = gy-006）；ubuntu-latest 无 squid 代理不适用。
+    # 不修改集群；网络/上游限流记 WARN/SKIP，hash 不一致/外链新增/#sha256 丢失判红。
+    if: ${{ github.event_name == 'workflow_dispatch' && (contains(format(',{0},', inputs.only), ',w12,') || contains(format(',{0},', inputs.only), ',fallback-e2e,')) }}
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 运行 fallback hash/消费者 oracle
+        run: bash test-squid/repro-fallback-e2e.sh
+
+      - name: 上传结果
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-squid-fallback-e2e
           path: /tmp/test-squid-results/
           if-no-files-found: warn
 
@@ -826,7 +885,7 @@ jobs:
   summary:
     name: 汇总
     timeout-minutes: 10
-    needs: [function, concurrency, vllm, parity, fallback, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
+    needs: [function, concurrency, vllm, parity, fallback, fallback-model, fallback-e2e, tools, upstream, imagebuild, cabundle, miss-p95, gitcode, stale-index, pip-metadata, apt-byhash, lfs-storeid, container-function, container-concurrency, container-vllm, container-tools, container-miss-p95, container-imagebuild, container-cabundle, container-pkg]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -862,7 +921,7 @@ jobs:
           # （或 opt-in 开关关闭），记 NOT-SELECTED 而不是静默省略。
           for pair in \
             'test-squid-function:P1-P5' 'test-squid-concurrency:P6' 'test-squid-vllm:P7' \
-            'test-squid-parity:W1' 'test-squid-fallback:W8' 'test-squid-upstream:P8' 'test-squid-imagebuild:B1' \
+            'test-squid-parity:W1' 'test-squid-fallback:W8' 'test-squid-fallback-model:M1' 'test-squid-fallback-e2e:W12' 'test-squid-upstream:P8' 'test-squid-imagebuild:B1' \
             'test-squid-cabundle:W3' 'test-squid-tools:T1-T2' 'test-squid-miss-p95:K6' \
             'test-squid-gitcode:W2' 'test-squid-stale-index:K2' 'test-squid-pip-metadata:K3' \
             'test-squid-apt-byhash:K4' 'test-squid-K5:K5' \
