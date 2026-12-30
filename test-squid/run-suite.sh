@@ -1501,8 +1501,6 @@ fallback-tiers() {
     return 1
 }
 
-# pip 真实下载 + 安装 + import 验证（pypi 经 squid）
-
 # =============================================================================
 # git smart fallback 组（squid.fallbackProxy.gitSmart，W9）
 #
@@ -2611,6 +2609,7 @@ git-smart-write() {
     gs_write_finish 0; return $?
 }
 
+# pip 真实下载 + 安装 + import 验证（pypi 经 squid）
 tool-pip() {
     ensure_pip || { echo "❌ pip 不可用且 bootstrap 失败"; return 1; }
     local dl="$RESULTS_DIR/pip-dl"; rm -rf "$dl"; mkdir -p "$dl"
