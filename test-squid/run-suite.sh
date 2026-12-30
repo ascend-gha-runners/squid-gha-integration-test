@@ -1538,6 +1538,9 @@ fallback-tiers() {
 #   负向：push（info/refs?service=git-receive-pack / git-receive-pack）与 LFS
 #     （info/lfs/objects/batch）不匹配 fallback ACL，直连 origin（无 X-Fallback-Proxy，
 #     也不得被 302 到 git-cdn）；dumb/archive/raw/API 同样不进 sidecar。
+#    gitcode release 下载（/<owner>/<repo>/releases/download/<tag>/<asset>）也不匹配
+#    upload-pack ACL：经代理直连 origin（无 X-Fallback-Proxy、无 git-cdn Location），
+#    通常 302 → file-cdn.gitcode.com；bounds 增加守护。
 # 策略自适应：探测三 host upload-pack；任一带 X-Fallback-Proxy: 1 即执行；仍是旧
 #   gitCdn 302 或全部 2xx 无 fallback 头（非 gitSmart 集群）→ 三 phase exit 2 SKIP；
 #   全部非 2xx 且无 fallback 头 → FAIL（链路异常）。
@@ -1558,6 +1561,7 @@ GS_ATOMGIT_REPO="${GIT_SMART_ATOMGIT_REPO:-https://atomgit.com/cann/catlass.git}
 GS_HOSTS="${GIT_SMART_HOSTS:-github gitcode atomgit}"
 GS_RAW_URL="${GIT_SMART_RAW_URL:-https://raw.githubusercontent.com/ascend-gha-runners/squid-gha-integration-test/main/README.md}"
 GS_ARCHIVE_URL="${GIT_SMART_ARCHIVE_URL:-https://github.com/ascend-gha-runners/squid-gha-integration-test/archive/refs/heads/main.tar.gz}"
+GS_RELEASE_URL="${GIT_SMART_RELEASE_URL:-https://gitcode.com/zhoucungen/gitcode-oauth/releases/download/v0.0.1/install.sh}"
 GS_HTTP_TIMEOUT="${GIT_SMART_HTTP_TIMEOUT:-120}"
 GS_NEG_TIMEOUT="${GIT_SMART_NEG_TIMEOUT:-45}"
 GS_LS_TIMEOUT="${GIT_SMART_LS_TIMEOUT:-120}"
@@ -1787,7 +1791,7 @@ gs_prepare_runner_gitconfig() {  # 运行时从 runner 真实全局 gitconfig �
 }
 
 gs_check_git_client() {  # <host> <repo>：使用真实 runner gitconfig（运行时已移除 git-cdn insteadOf）；ls-remote + 浅克隆（POST），trace 取证 fallback 头
-    local host="$1" repo="$2" trace out rc head_sha origin n_fb cdir clog
+    local host="$1" repo="$2" trace out rc head_sha origin n_fb cdir clog lazy_file lazy_trace lazy_blob lazy_rc lazy_size
     trace="$GS_DIR/ls-remote-$host.trace"; out="$GS_DIR/ls-remote-$host.out"
     rc=0
     git_to "$GS_LS_TIMEOUT" env GIT_TERMINAL_PROMPT=0 GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
@@ -1853,6 +1857,80 @@ gs_check_git_client() {  # <host> <repo>：使用真实 runner gitconfig（运�
     fi
     GS_PASS=$((GS_PASS+1))
     echo "✓ $host 浅克隆成功（HEAD=${head_sha:0:12} origin=$origin；POST git-upload-pack 经 fallback，X-Fallback-Proxy 命中 ${n_fb} 次）"
+    # B1. partial clone lazy 对象获取（2026-12-30 增补）：blob:none clone 后选 README（或首个文件）
+    # 单文件 show，触发 promisor lazy fetch；断言 rc=0、trace 命中 X-Fallback-Proxy 且含 POST
+    # git-upload-pack（不拉全库大 blob；lazy 请求未走 fallback / 直连 origin 均判红）。
+    lazy_file=$(git -C "$cdir" ls-tree -r --name-only HEAD 2>/dev/null | grep -m1 -E '(^|/)README(\.md|\.rst|\.txt)?$' || true)
+    [ -n "$lazy_file" ] || lazy_file=$(git -C "$cdir" ls-tree -r --name-only HEAD 2>/dev/null | head -1)
+    if [ -z "$lazy_file" ]; then
+        GS_FAIL=$((GS_FAIL+1))
+        echo "✗ $host blob:none clone 后未找到可测文件（无法触发 lazy 对象获取）"
+        return 1
+    fi
+    lazy_trace="$GS_DIR/lazy-$host.trace"; lazy_blob="$GS_DIR/lazy-$host.blob"
+    lazy_rc=0
+    git_to "$GS_LS_TIMEOUT" env GIT_TERMINAL_PROMPT=0 GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
+        git -C "$cdir" show "HEAD:$lazy_file" > "$lazy_blob" 2> "$lazy_trace" || lazy_rc=$?
+    if [ "$lazy_rc" -ne 0 ] || [ ! -s "$lazy_blob" ]; then
+        GS_FAIL=$((GS_FAIL+1))
+        echo "✗ $host blob:none lazy 获取失败（git show HEAD:$lazy_file rc=$lazy_rc；promisor lazy fetch 未成功）"
+        tail -n 4 "$lazy_trace" 2>/dev/null | sed 's/^/    /'
+        return 1
+    fi
+    if ! grep -aq 'POST /.*git-upload-pack' "$lazy_trace" 2>/dev/null; then
+        GS_FAIL=$((GS_FAIL+1))
+        echo "✗ $host blob:none lazy 获取 trace 未见 POST /.*git-upload-pack（lazy 对象未经 fallback POST）"
+        return 1
+    fi
+    if ! grep -aiq 'x-fallback-proxy: *1' "$lazy_trace" 2>/dev/null; then
+        GS_FAIL=$((GS_FAIL+1))
+        echo "✗ $host blob:none lazy 获取 trace 未见 X-Fallback-Proxy: 1（lazy 请求未走 fallback）"
+        return 1
+    fi
+    if grep -aiq 'location: .*git-cdn' "$lazy_trace" 2>/dev/null; then
+        GS_FAIL=$((GS_FAIL+1))
+        echo "✗ $host blob:none lazy 获取 trace 出现 git-cdn Location（旧 302 仍在）"
+        return 1
+    fi
+    n_fb=$(grep -aic 'x-fallback-proxy: *1' "$lazy_trace" 2>/dev/null || true); [ -n "$n_fb" ] || n_fb=0
+    lazy_size=$(wc -c < "$lazy_blob" | tr -d ' ')
+    GS_PASS=$((GS_PASS+1))
+    echo "✓ $host lazy 对象获取成功（blob:none show HEAD:$lazy_file，${lazy_size}B；trace X-Fallback-Proxy 命中 ${n_fb} 次，含 POST git-upload-pack）"
+    return 0
+}
+
+gs_check_tree_zero() {  # 可选：github --filter=tree:0 clone → 单文件 show（lazy 树+blob）；失败/超时记 WARN，成功计 PASS
+    local repo="$GS_GITHUB_REPO" cdir="$GS_DIR/clone-tree0" trace="$GS_DIR/clone-tree0.trace"
+    local clog="$GS_DIR/clone-tree0.log" blob="$GS_DIR/clone-tree0.blob" rc=0 n_fb
+    echo "--- B2. 可选：github --filter=tree:0 clone → 单文件 lazy show（失败/超时记 WARN）---"
+    rm -rf "$cdir"
+    git_to "$GS_CLONE_TIMEOUT" env GIT_TERMINAL_PROMPT=0 GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
+        git clone -q --depth 1 --filter=tree:0 --no-checkout "$repo" "$cdir" > "$clog" 2> "$trace" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        GS_WARN=$((GS_WARN+1))
+        echo "⚠️ github tree:0 clone 失败（rc=$rc；可选检查 WARN）"
+        tail -n 3 "$trace" 2>/dev/null | sed 's/^/    /'
+        return 0
+    fi
+    rc=0
+    git_to "$GS_LS_TIMEOUT" env GIT_TERMINAL_PROMPT=0 GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
+        git -C "$cdir" show "HEAD:README.md" > "$blob" 2> "$trace" || rc=$?
+    if [ "$rc" -ne 0 ] || [ ! -s "$blob" ]; then
+        GS_WARN=$((GS_WARN+1))
+        echo "⚠️ github tree:0 clone 后 show HEAD:README.md 失败（rc=$rc；可选检查 WARN）"
+        tail -n 3 "$trace" 2>/dev/null | sed 's/^/    /'
+        return 0
+    fi
+    if ! grep -aq 'POST /.*git-upload-pack' "$trace" 2>/dev/null || ! grep -aiq 'x-fallback-proxy: *1' "$trace" 2>/dev/null \
+        || grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null; then
+        GS_WARN=$((GS_WARN+1))
+        echo "⚠️ github tree:0 lazy show trace 未满足 fallback+POST（可选检查 WARN）"
+        tail -n 3 "$trace" 2>/dev/null | sed 's/^/    /'
+        return 0
+    fi
+    n_fb=$(grep -aic 'x-fallback-proxy: *1' "$trace" 2>/dev/null || true); [ -n "$n_fb" ] || n_fb=0
+    GS_PASS=$((GS_PASS+1))
+    echo "✓ github tree:0 clone → show HEAD:README.md 成功（$(wc -c < "$blob" | tr -d ' ')B；trace X-Fallback-Proxy 命中 ${n_fb} 次且含 POST git-upload-pack）"
     return 0
 }
 
@@ -1981,6 +2059,50 @@ gs_check_nonfallback() {  # <name> <url> [curl args...]：非 fallback 源不回
     esac
 }
 
+gs_check_release_direct() {  # <name> <url>：gitcode release 下载应直连 origin（不进 gitSmart fallback；允许 301/302/200/206；302 验 Location）
+    local name="$1" url="$2"
+    local hdr="$GS_DIR/release-$name.hdr" body="$GS_DIR/release-$name.body"
+    local code fbh loc cs
+    code=$(gs_http "$GS_HTTP_TIMEOUT" 2 "$hdr" "$body" "$url")
+    fbh=$(gs_hdr_fallback "$hdr"); loc=$(gs_hdr_location "$hdr"); cs=$(gs_hdr_cache_status "$hdr")
+    if gs_hdr_has_fallback "$hdr"; then
+        GS_FAIL=$((GS_FAIL+1))
+        echo "✗ $name HTTP=$code 出现 X-Fallback-Proxy: $fbh ← gitcode release 被误接入 fallback sidecar url=$url"
+        return 1
+    fi
+    case "$loc" in
+        *git-cdn*|*git_cdn*|*svc.cluster.local*)
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ $name HTTP=$code Location=$loc ← gitcode release 被 302 到内部 git-cdn url=$url"
+            return 1 ;;
+    esac
+    case "$code" in
+        200|206)
+            GS_PASS=$((GS_PASS+1))
+            echo "✓ $name HTTP=$code fb=无 location=${loc:-无} cache=${cs:-无}（gitcode release 直连 origin，未走 fallback）url=$url"
+            return 0 ;;
+        301|302)
+            case "$loc" in
+                *file-cdn*|*file_cdn*)
+                    GS_PASS=$((GS_PASS+1))
+                    echo "✓ $name HTTP=$code fb=无 Location=$loc（file-cdn；gitcode release 直连 origin，未走 fallback）url=$url"
+                    return 0 ;;
+                "")
+                    GS_WARN=$((GS_WARN+1))
+                    echo "⚠️ $name HTTP=$code 但无 Location（直连 3xx 无跳转目标；证据留档）fb=无 url=$url"
+                    return 2 ;;
+                *)
+                    GS_WARN=$((GS_WARN+1))
+                    echo "⚠️ $name HTTP=$code Location=$loc（非 file-cdn 但未命中 git-cdn；记录现状 WARN）fb=无 url=$url"
+                    return 2 ;;
+            esac ;;
+        *)
+            GS_WARN=$((GS_WARN+1))
+            echo "⚠️ $name HTTP=$code（直连 origin 不可达/5xx，WARN；无 fallback 头）fb=无 location=${loc:-无} url=$url"
+            return 2 ;;
+    esac
+}
+
 git-smart-paths() {
     GS_DIR="$RESULTS_DIR/git-smart"; mkdir -p "$GS_DIR"
     : > "$RESULTS_DIR/git-smart.log"
@@ -2005,6 +2127,8 @@ git-smart-paths() {
         repo=$(gs_repo_for_host "$host") || continue
         gs_check_git_client "$host" "$repo" || true
     done
+
+    gs_check_tree_zero || true
 
     gs_check_authorization || true
 
@@ -2037,9 +2161,10 @@ git-smart-bounds() {
             --data "$lfs_body" || true
     done
 
-    echo "--- E. 非 fallback 源不回归：raw / archive 仍走 helper gh-proxy，无 X-Fallback-Proxy ---"
+    echo "--- E. 非 fallback 源不回归：raw / archive 仍走 helper gh-proxy；gitcode release 下载直连 origin，无 X-Fallback-Proxy ---"
     gs_check_nonfallback raw-readme "$GS_RAW_URL" -r 0-65535 || true
     gs_check_nonfallback github-archive "$GS_ARCHIVE_URL" -r 0-65535 || true
+    gs_check_release_direct gitcode-release "$GS_RELEASE_URL" || true
 
     echo "RESULT: pass=$GS_PASS fail=$GS_FAIL warn=$GS_WARN (git smart bounds)"
     if [ "$GS_FAIL" -eq 0 ]; then

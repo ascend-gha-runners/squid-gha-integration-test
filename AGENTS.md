@@ -200,8 +200,8 @@ PR #3638 / chart 0.1.48；gitSmart 拆 github / gitcode 双开关，gy-006 两�
 响应 200 + `X-Fallback-Proxy: 1`、不再 302（无 Location）；客户端 `Authorization` 原样透传。
 push（receive-pack）与 LFS（`info/lfs/objects/batch`）直连 origin，不带 fallback 头、不被 302 到 git-cdn。
 用例分三 phase：`git-smart-paths`（runner 真实 gitconfig 准备 + 三 host upload-pack GET + 真实
-`git ls-remote`/浅克隆 + Authorization 有效/无效 token 200/401 对照）、`git-smart-bounds`（push/LFS
-负向 + raw/archive 非回归）、`git-smart-write`（`CQ_GITCODE_TOKEN`：GitCode 临时仓 API 认证/建仓 →
+`git ls-remote`/浅克隆 + partial clone lazy 对象获取（blob:none clone 后单文件 show；断言 rc=0+trace fallback+POST）+ 可选 github `--filter=tree:0`（成功 pass/失败 WARN）+ Authorization 有效/无效 token 200/401 对照）、`git-smart-bounds`（push/LFS
+负向 + raw/archive/gitcode release 直连非回归）、`git-smart-write`（`CQ_GITCODE_TOKEN`：GitCode 临时仓 API 认证/建仓 →
 带凭据 clone/push → ls-remote/API 确认 → LFS 上传/回读/batch → 分支删除 → 删临时仓；atomgit 同仓探测）。
 **非 gitSmart 集群（旧 gitCdn 302 / 无 fallback 头）三 phase 均 exit 2 SKIP，不会误红。**
 
@@ -222,22 +222,27 @@ UA 才进入 git-cdn 缓存/回源逻辑（不跟随 3xx，直接断言 200/无 
 写操作实测前会先校验 `/user` 取 login（token/PRIVATE-TOKEN/bearer/query/private_token 五形态探测），
 GitCode 临时仓名带 run id；结尾/`trap` 删除远端临时分支与 `DELETE /repos/<slug>`，失败仅告警并打印 HTTP 码。
 
-**最新复测（2026-12-30，rebase 后 head fd35021，chart 0.1.48 rev 176）**：PR #59 已 rebase 到
-`origin/main` `5975587`（含 W8 移除 rust/crates fallback）并 force-with-lease 推送；gy-006 升级到
-rebase 后的新 chart（`fallback_git_domains=5`、`server_name github.com=1`、gitSmart 双开关开、
-`gitCdn` 302 关）后，`only=git-smart` run 52718869321 success：`git-smart-paths` pass=13、
-`git-smart-bounds` pass=11、`git-smart-write` SKIP（secret 仍 401）；同 head 旧 chart 0.1.46 上的
-PR 事件 run 52713938274 中 W9 三 phase 全 SKIP（非 gitSmart 集群），升级后已实跑通过。
+**最新复测（2026-12-30，head 3a99c5c，chart 0.1.48 rev 176）**：PR #59 已 rebase 到 `origin/main` `5975587`；
+W1 parity 与 B1 imagebuild 已适配 gitSmart（parity 探针带 git UA + 三合法路径；imagebuild 探针区分
+302→git-cdn / gitSmart fallback 200，clone 剥离客户端 insteadOf 确保走 squid；B1 容器层同理）。
+`only=git-smart` run 52738247615 success：paths pass=13、bounds pass=11、write pass=21 warn=1（workflow
+token 可用：建仓/push/LFS/atomgit 通过，仅删仓 403 `no scopes:delete_projects` WARN）。随后新增
+gitcode release 直连守护（bounds +1 条）与 partial clone lazy 依赖获取守护（paths：三 host lazy show + 可选
+github tree:0 1 条），下一轮 run 验证新计数；PR 全量 run 进行中（parity/imagebuild/W9 已 success；B1-c 修复后待确认）。
 
-**当前状态（2026-12-29）**：repository secret `CQ_GITCODE_TOKEN`（updatedAt 2026-11-20）被 GitCode API
-拒绝（token 头 401 `token not found`；PRIVATE-TOKEN/bearer/query/private_token 均 401 `Bad credentials`），
-workflow 的 `git-smart-write` 记 SKIP（run 52537607579 证据；paths pass=13 / bounds pass=11 全绿）。更新
-secret 后重跑 `only=git-smart` 即可实测。本机方案 B 用 `~/.git-credentials` 的有效 gitcode token 经 gy-006
-`squid-cache-0`（port-forward 本地 13128→pod 3129，临时 600 gitconfig + `http.extraheader`）已实测：
-GitCode 建仓/带凭据 clone+push/删除分支/LFS 上传+回读+batch 200、atomgit 同仓 push/LFS 均成功；gy-006 squid
-access log 中 push/LFS 为 `HIER_DIRECT peer_ip=116.205.6.180`，fallback-proxy 无 `git-receive-pack`/`info/lfs`
-（仅 clone upload-pack 25 行）；临时分支已删，临时仓 DELETE 返回 403 `no scopes:delete_projects`（本机 token
-缺删仓 scope），遗留 `ccijunk/squid-gitsmart-w9-local-20261229221616`（仅 main 分支）待人工删除。
+**gitcode release 不受 fallback 影响（2026-12-30 实测）**：
+`https://gitcode.com/zhoucungen/gitcode-oauth/releases/download/v0.0.1/install.sh` 经 squid GET 302 →
+`file-cdn.gitcode.com/...?auth_key=...`，无 `X-Fallback-Proxy`、Server: elb；`curl -L` 最终 200/2466B 无
+fallback 头；gitSmart ACL 仅匹配 upload-pack，helper 仅 github archive/releases→gh-proxy，无 gitcode 规则。
+bounds 新增 `gitcode-release` 守护（允许 301/302/200/206；302 验 file-cdn/非 git-cdn；超时/5xx WARN）。
+
+**当前状态（2026-12-30 19:00 CST）**：`gh secret list`/API 的 `CQ_GITCODE_TOKEN` updatedAt 仍为
+`2026-11-20T11:13:41Z`，但 workflow 实际已可用（run 52725622398/52738247615：`mode=private-token user=ccijunk`；
+write pass=21 warn=1）；清理临时仓 `DELETE` 仍 403 `no scopes:delete_projects` 记 WARN。本机
+`~/.git-credentials` token GET /user 200，DELETE 遗留仓仍 403；遗留临时仓：
+`ccijunk/squid-gitsmart-w9-local-20261229221616`、`ccijunk/squid-gitsmart-write-52725622398-1-1798624643`、
+`ccijunk/squid-gitsmart-write-52738247615-1-1798629300`（分支已删，仅 auto_init main；待有 `delete_projects`
+权限凭据或 Web 清理）。
 
 ```bash
 # 只跑 W9（git-smart + summary 两个 job；workflow_dispatch 默认含 GitCode 写操作）
@@ -329,7 +334,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `vllm 通信模拟` | ModelScope/HF 双通道模型下载 + OpenAI API 8 并发 SSE（自带 mock origin） |
 | `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only）。规则13 `ck_git_rewrite`：GET 带 `User-Agent: git/2.43.0`，兼容旧 gitCdn 302→git-cdn（任意 policy）、gitSmart fallback 200 + `X-Fallback-Proxy: 1` + `# service=git-upload-pack` 广告、非 gitSmart 的 direct/gh-proxy 200；308、非 git-cdn 302、无 fallback 头且不属原规则的 200 均判红；W11（rust manifest/.toml.sha256）由 PR #62 另行处理 |
 | `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：fallback 输入 = PyTorch `/whl/cpu`、`/pytorch-wheels/`、`/pypi-packages/` 与 mirror.sjtu（+ 4-input 集群的 mirrors.huaweicloud pypi；**rust/crates 不在 fallback**，2026-12-29 移除）客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向；A4 按第 4 input 自适探测）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN；rust/crates tier 仅作直连可达性参考）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
-| `git smart fallback` | W9（PR #3638 / chart 0.1.48）：仅 gy-006 / hk-001 启用 gitSmart；github/gitcode/atomgit 的 git smart clone/fetch（upload-pack）经 fallback peer → nginx → git-cdn：200 + `X-Fallback-Proxy: 1` + 无 Location；真实 runner gitconfig（运行时移除三 host→git-cdn insteadOf，备份到 artifact）下 git ls-remote/浅克隆 trace 命中 fallback；`github.token` 有效 200 / 无效 401 验证 Authorization 透传；push（receive-pack）/LFS 直连 origin（无 fallback 头、无 git-cdn 302，直连异常记 WARN）；raw/archive 非回归；`git-smart-write` 用 `CQ_GITCODE_TOKEN` 实测 GitCode 临时仓带凭据 push/LFS 上传/回读/分支删除/仓库清理（仅 workflow_dispatch，PR 事件 0，无 secret SKIP；当前 CQ_GITCODE_TOKEN 失效 → workflow SKIP，本机经 gy-006 squid 实测 push/LFS/atomgit 通过，删仓受 token scope 限制遗留待人工清理；atomgit 同仓探测 WARN）；非 gitSmart 集群 SKIP。单跑 `only=git-smart` 或 `only=w9`（runner 层 only） |
+| `git smart fallback` | W9（PR #3638 / chart 0.1.48）：仅 gy-006 / hk-001 启用 gitSmart；github/gitcode/atomgit 的 git smart clone/fetch（upload-pack）经 fallback peer → nginx → git-cdn：200 + `X-Fallback-Proxy: 1` + 无 Location；真实 runner gitconfig（运行时移除三 host→git-cdn insteadOf，备份到 artifact）下 git ls-remote/浅克隆 trace 命中 fallback；`github.token` 有效 200 / 无效 401 验证 Authorization 透传；push（receive-pack）/LFS 直连 origin（无 fallback 头、无 git-cdn 302，直连异常记 WARN）；raw/archive 非回归；gitcode release 下载直连 origin（无 fallback 头/无 git-cdn Location；允许 301/302/200/206，302 验 Location 指 file-cdn 或至少非 git-cdn，超时/5xx WARN）；`git-smart-write` 用 `CQ_GITCODE_TOKEN` 实测 GitCode 临时仓带凭据 push/LFS 上传/回读/分支删除/仓库清理（仅 workflow_dispatch，PR 事件 0，无 secret SKIP；2026-12-30 workflow token 可用：run 52725622398/52738247615 write pass=21 warn=1；清理删仓仍 403 no scopes:delete_projects 记 WARN；本机 token 同缺 delete_projects；遗留 3 个临时仓待人工清理；atomgit 同仓探测 WARN）；非 gitSmart 集群 SKIP。单跑 `only=git-smart` 或 `only=w9`（runner 层 only） |
 | `上游通道健康` | gh-proxy 延迟预算（p50≤5s，A/B 对照）+ read_timeout 数据留档（R17，runner 层 only；Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量） |
 | `镜像构建网络模拟` | vllm-ascend Dockerfile.310p 外网面复刻（R18）：catlass 子模块（gitcode.com pinned commit）+ cmake 第三方压缩包（cann-src-third-party ×5 两遍拉取 sha256 比对）+ clone vllm 大 pack（clone 用 `GIT_CONFIG_GLOBAL/SYSTEM=/dev/null` 剥离客户端 insteadOf，避免容器层镜像直连 git-cdn 绕过 squid；先带 git UA 探针确认链路：旧 `302→git-cdn` 保留 clone stderr `redirecting to ...git-cdn` 断言；gitSmart fallback 200 要求 clone trace `X-Fallback-Proxy: 1` 且无 302 跳转；两者都不匹配即判红）+ OBS 静态资产（CANN `.run` Range/HEAD 带 Referer、CI 覆盖率 JSON/tar.gz 魔数、gitleaks ELF 执行、负样本 404） |
 | `no_proxy × CA 注入矩阵` | CA 形态取证（纯 squid CA vs bundle）+ no_proxy 生效性 + 排他/union/追加三语义工具的直连/MITM 双路径矩阵 + 新增直连域（云元数据端点、LLM 统计/API 域，PR #2194）是否真的绕开 squid（R19，独立脚本 no-proxy-ca-test.sh；TLS-FAIL 红、NO_PROXY-MISS 红、OTHER-ERR/SKIP 不判红） |
