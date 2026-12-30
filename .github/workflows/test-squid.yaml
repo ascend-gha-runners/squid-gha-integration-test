@@ -798,8 +798,9 @@ jobs:
     timeout-minutes: 60
     needs: [imagebuild, container-miss-p95]
     # 容器层复刻更贴近真实构建执行环境：cmake REQ_URL 拉包与 Dockerfile L92 的
-    # vllm clone 本就发生在 build 容器内；镜像自带 gitconfig insteadOf（环境正道）
-    # 与脚本 -c 同值叠加，验证镜像内 gitconfig 形态下三路外网流量全通 + CA 信任路径
+    # vllm clone 本就发生在 build 容器内；镜像自带 gitconfig insteadOf 会绕过 squid
+    # 直连集群 git-cdn，故 ib-vllm-clone clone 时用 GIT_CONFIG_GLOBAL/SYSTEM=/dev/null
+    # 剥离 insteadOf（探针仍显式代理），确保三路外网流量真实验证 squid + CA 路径
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-amd64-cpu-2", "gy-006"]' || inputs.runner) }}
     container:
       image: ${{ inputs.container_image || 'swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12' }}

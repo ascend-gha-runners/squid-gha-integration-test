@@ -558,7 +558,7 @@ squid 的流量。
 |---|---|---|---|
 | `ib-catlass` | `git fetch --depth 1` 固定 commit（`CATLASS_COMMIT`，.gitmodules pinned）拉 gitcode.com/cann/catlass（checkout submodules:recursive 形态） | fetch 成功 + 工作区内容落盘（>10 文件）；pinned commit 被托管端拒绝时回退默认分支 depth1（⚠️ 降级数据点，不判失败） | R18 |
 | `ib-tarballs` | cmake REQ_URL 5 个 release 压缩包（abseil-cpp/protobuf/googletest/json/makeself）两遍拉取；明细落 probes.tsv + imagebuild-cache.tsv | 两遍均 2xx + sha256 一致（缓存内容完整性）；Cache-Status 仅留档不判结论（可缓存性取决于 refresh_pattern） | R18 |
-| `ib-vllm-clone` | 直连 github URL `clone --depth 1 -b <tag>`；旧策略由 squid 302 → 集群内 git-cdn（2026-11-05 起不再显式 insteadOf 到 gh-proxy），gitSmart 策略由 fallback peer → git-cdn（200 + `X-Fallback-Proxy: 1`）；tag 预检不存在自动取最新 tag | 先经现有代理（`px_curl`）带 `User-Agent: git/2.43.0` 探针 github upload-pack：旧链路 = `302` 且 Location 命中 `git-cdn`，gitSmart 链路 = `200` + `X-Fallback-Proxy: 1` + 响应体含 `# service=git-upload-pack` 广告；其余（含 308、非 git-cdn 302、无 fallback 头 200）明确判红并打印证据。clone（保留 600s 超时）必须成功 + 工作区 >100 文件：302 模式要求 stderr 出现 `redirecting to ...git-cdn`；gitSmart 模式（`GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1`）要求 trace 命中 `X-Fallback-Proxy: 1` 且不得出现 `redirecting to ...git-cdn`（任一不匹配判红，不允许 clone 直连 origin 默默通过） | R18 |
+| `ib-vllm-clone` | 直连 github URL `clone --depth 1 -b <tag>`（clone 时用 `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null` 剥掉客户端 insteadOf：容器层 CANN 镜像的 github.com→git-cdn 直连会绕过 squid，剥离后才能测到 squid 链路）；旧策略由 squid 302 → 集群内 git-cdn（2026-11-05 起不再显式 insteadOf 到 gh-proxy），gitSmart 策略由 fallback peer → git-cdn（200 + `X-Fallback-Proxy: 1`）；tag 预检不存在自动取最新 tag | 先经现有代理（`px_curl`）带 `User-Agent: git/2.43.0` 探针 github upload-pack：旧链路 = `302` 且 Location 命中 `git-cdn`，gitSmart 链路 = `200` + `X-Fallback-Proxy: 1` + 响应体含 `# service=git-upload-pack` 广告；其余（含 308、非 git-cdn 302、无 fallback 头 200）明确判红并打印证据。clone（保留 600s 超时）必须成功 + 工作区 >100 文件：302 模式要求 stderr 出现 `redirecting to ...git-cdn`；gitSmart 模式（`GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1`）要求 trace 命中 `X-Fallback-Proxy: 1` 且不得出现 `redirecting to ...git-cdn`（任一不匹配判红，不允许 clone 直连 origin 默默通过） | R18 |
 | `ib-ascend-obs` | myhuaweicloud OBS 静态资产四类：CANN toolkit `.run`（带 `Referer` 防盗链，Range 32B + HEAD Content-Length）、CI 覆盖率 JSON（Range 首字节）、覆盖率 `outputs.tar.gz`（gzip 魔数；`HEAVY=1` 两遍全量 sha256）、gitleaks 单文件 ELF（`wget --no-check-certificate` 形态，下载后执行 `version`） | Range 必须 206 且魔数正确（`#!` / `{` / `1f8b08` / `7f454c46`）；CANN 包 Content-Length >100MB；HEAVY 两遍 sha256 一致；负样本不存在 key 必须 403/404（R3）；`X-Cache-Lookup`/`Via` 仅留档不判 HIT | R18、R3、F6 |
 
 两层口径：真实构建里 catlass checkout 发生在 runner workspace（build 之前）、
@@ -574,7 +574,9 @@ OBS 分支（规则 11 把 OBS 划入不重写范围），实际命中规则 12�
 **B1 的 gitSmart 适配（2026-12-30）**：gitSmart 关闭 `urlRewrite.gitCdn` 302 后，github
 upload-pack 由 fallback peer → git-cdn 承载；`ib-vllm-clone` 用带 git UA 的前置探针区分
 `302→git-cdn` 与 `gitSmart fallback 200`，再分别用 clone stderr / `GIT_TRACE_CURL` 断言
-确实走 git-cdn（探针与 clone 证据不一致、或两者均不匹配均判红）。**W11（rust manifest
+确实走 git-cdn（探针与 clone 证据不一致、或两者均不匹配均判红）。clone 需用
+`GIT_CONFIG_GLOBAL/SYSTEM=/dev/null` 剥离客户端 insteadOf：容器层 CANN 镜像自带
+github.com→git-cdn 直连重写会绕过 squid/fallback，导致 fallback trace 不命中。**W11（rust manifest
 与 `.toml.sha256` 一致性）由 PR #62 另行处理，本分支不包含。**
 
 ### cabundle 组（no_proxy × CA 注入矩阵，R19，runner + 容器两层）

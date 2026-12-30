@@ -3287,7 +3287,10 @@ ib-vllm-clone() {
     fi
     # clone 带 GIT_TRACE_CURL（仅请求行/响应头，不落数据）：旧 302 链路看 stderr 的
     # redirecting→git-cdn；gitSmart 链路看 trace 里的 X-Fallback-Proxy 命中。
-    if ! timeout 600 env GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
+    # 剥掉客户端 insteadOf：容器层 CANN 镜像会把 github.com 重写到集群 git-cdn，
+    # 直连会绕过 squid/fallback（trace 无 X-Fallback-Proxy）；与 parity clone 同法。
+    if ! timeout 600 env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+        GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
         git clone --depth 1 -b "$ref" \
         https://github.com/vllm-project/vllm "$dir" 2>"$err"; then
         echo "❌ vllm clone 失败：$(head -c 200 "$err" | tr '\n' ' ')"
