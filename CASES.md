@@ -78,7 +78,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | K4 | apt by-hash 不可变索引是否被 deny 误伤 | `run-suite.sh --mode apt-byhash` | test-squid / apt-byhash | `apt_byhash=1` | by-hash 必须 HIT 且哈希==文件名；可变索引不得缓存 |
 | K5 | GitCode LFS/Release CDN 的 store_id 去 query 缓存键 | `repro-lfs-storeid.sh` | test-squid / lfs-storeid | `lfs_store_id=1`（单跑 `only=k5`） | 第二发不同签名命中=PASS；任一 phase FAIL 判红 |
 | K6 | MISS p95 假慢（broker 长轮询顶爆口径） | `repro-miss-p95.sh` | test-squid / miss-p95、container-miss-p95（K6-c） | 默认 | 全量 p95 落 hold 区间且排除 poll 后健康 |
-| W1 | 13 条透明重写规则是否同构 | `run-suite.sh --mode parity` | test-squid / parity | 默认（`stale_strict`） | 规则签名 + 负样本全绿 |
+| W1 | 13 条透明重写规则是否同构 | `run-suite.sh --mode parity` | test-squid / parity | 默认（`stale_strict`） | 规则签名 + 负样本全绿（规则13 兼容旧 gitCdn 302 / gitSmart fallback 200 / 非 gitSmart direct-gh-proxy 200） |
 | W2 | gitcode.com → 缓存后端 insteadOf 是否生效并有缓存收益 | `run-suite.sh --mode gitcode --container` | test-squid / gitcode | `gitcode=1`、`gitcode_backend` | 重写生效 + 第二次 clone 命中缓存 |
 | W3 | no_proxy × CA 注入矩阵（排他/union/追加、直连域绕行） | `run-suite.sh --mode cabundle` | test-squid / cabundle、container-cabundle（W3-c） | 默认（`bundle_fix`、`np_strict`） | TLS-FAIL / NO_PROXY-MISS 判红 |
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
@@ -91,7 +91,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | G1 | git-cdn 是否跟得上上游最新 commit | `repro-gitcdn-latest.sh` | test-gitcdn / gitcdn-latest | `latest=1` 或定时 | 逐仓库 HEAD 可达且未落后 |
 | G2 | gitcode clone 性能（容器层） | `gitcode-clone-bench.sh` | test-gitcode-clone / clone-bench | 默认 | 两次 clone 全绿 + 缓存收益 |
 | G3 | git-cdn 能否为未同步 SHA 回源 | `repro-gitcdn-unsynced-sha.sh` | test-gitcdn / gitcdn-unsynced | 非 schedule 轮次 | 正向取到该 SHA；`not our ref` 判红 |
-| B1 | 镜像构建外网面（子模块/cmake 包/vllm 大 pack/OBS 资产） | `run-suite.sh --mode imagebuild` | test-squid / imagebuild、container-imagebuild（B1-c） | 默认 | 四路全通；无 302 即判红 |
+| B1 | 镜像构建外网面（子模块/cmake 包/vllm 大 pack/OBS 资产） | `run-suite.sh --mode imagebuild` | test-squid / imagebuild、container-imagebuild（B1-c） | 默认 | 四路全通；vllm clone 按探针确认确实走 git-cdn（旧 302→git-cdn 或 gitSmart fallback 200；两者都不匹配即判红） |
 | O1 | 单 runner 出网矩阵（每域 squid vs 直连对照） | workflow 内联 `probe` 函数 | probe-domain / probe | `runner`、`repeat`、`only_domains` | 只出证据 TSV，不判红 |
 | O2 | git-cdn 部分克隆的过滤行为 | workflow 内联探针 | probe-gitcdn-filter / probe | 默认 | 只出证据 TSV，不判红 |
 
@@ -211,11 +211,24 @@ gy-006 的 squid 启用 `url_rewrite_program`：客户端零镜像配置，官�
 - `fallback`（https://github.com/opensourceways/ascend-ci-deployment/pull/3499 全源回退代理）：`crates-config-guard` 正向断言 dl 已改写为
   `static.crates.io/crates`；其余按 rewrite 策略断言（conda→nju、git-cdn 302 等）
 
+**规则13 的 gitSmart 适配（2026-12-30）**：gitSmart 开启时 github upload-pack 走 fallback
+peer → nginx → git-cdn，返回 200 + `X-Fallback-Proxy: 1`（不再 302）；git-cdn 的
+`redirect_browsers()` 对非 git UA 返回 308，因此 `ck_git_rewrite` 探针带
+`User-Agent: git/2.43.0`（对齐真实 git 客户端），响应体存 `parity-git-info-refs.body`。
+合法落点三种：① 302 且 Location 命中 `git-cdn-service*.svc.cluster.local:8000`（任意 policy，
+Location 非 git-cdn 仍判红）；② 200 + `X-Fallback-Proxy: 1` + 响应体含
+`# service=git-upload-pack` 广告（gitSmart 路径，随后仍执行 clone 覆盖 POST）；
+③ 非 gitSmart 的 200 保持原规则（direct 直连源站 / rewrite-fallback 落 gh-proxy）。
+308、非 git-cdn 的 302、无 fallback 头且不满足③的 200、以及 fallback 200 但非 git 广告均判红，
+不放松成“任意 200 都过”。`REWRITE_POLICY` 仍由 crates config 探测：rust/crates 移出 fallback 后
+gy-006 会显示 `policy=rewrite`，但规则13 独立识别 gitSmart。**W11（rust manifest 与
+`.toml.sha256` 一致性）由 PR #62 另行处理，本分支不包含。**
+
 | 检查点 | 规则 | 判定（状态码 + 魔数/内容签名） |
 |---|---|---|
 | pypi-simple / pypi-packages（动态取真实 wheel） | 规则1/12：索引页 + files.pythonhosted 对象域 | 200/206 + 相对路径或官方 URL |
 | gh-archive / gh-release / gh-raw | 规则3/13：gh-proxy 前缀式 | gzip 魔数 `1f8b08` / ELF 魔数 `7f454c46` / 200 |
-| gh-git-info-refs / gh-git-clone（`GH_GIT_REWRITE_REPO`，默认 minghuaslab/flash-attention-npu） | 规则13：git smart-HTTP 双端点（`info/refs` GET + `git-upload-pack` POST） | ① 落点断言：rewrite 策略响应头必须命中 gh-proxy 特征（`Server: elb` / `X-Using-Nginx-Controller`），direct 策略必须**不**命中；② `GIT_CONFIG_GLOBAL/SYSTEM=/dev/null` 剥掉 insteadOf 后真 clone（`--depth 1 --filter=blob:none --no-checkout`）成功、HEAD 可解析、origin 未被 gitconfig 重写（否则测的是客户端重写而非 squid） |
+| gh-git-info-refs / gh-git-clone（`GH_GIT_REWRITE_REPO`，默认 minghuaslab/flash-attention-npu） | 规则13：git smart-HTTP 双端点（`info/refs` GET + `git-upload-pack` POST） | ① 落点断言（GET 带 `User-Agent: git/2.43.0`，`Accept: application/x-git-upload-pack-advertisement`）：合法路径 = 302 且 Location 命中 `git-cdn-service*.svc.cluster.local:8000`（任意 policy）；或 200 + `X-Fallback-Proxy: 1` + 响应体含 `# service=git-upload-pack` 广告（gitSmart，后续 clone 仍执行）；或非 gitSmart 的 200 按原规则（rewrite/fallback 必须命中 gh-proxy 特征 `Server: elb` / `X-Using-Nginx-Controller`，direct 必须不命中且视为源站直连）；308、302 非 git-cdn、无 fallback 头且不满足上述条件的 200 均判红；② `GIT_CONFIG_GLOBAL/SYSTEM=/dev/null` 剥掉 insteadOf 后真 clone（`--depth 1 --filter=blob:none --no-checkout`）成功、HEAD 可解析、origin 未被 gitconfig 重写（否则测的是客户端重写而非 squid） |
 | goproxy-list / go-tarball / go-json | 规则5：goproxy.cn 同构 / tarball→dl.google.com / `?mode=json`→golang.google.cn | `^v` / gzip / `"` version` JSON（tool-18 事故回归位，R15） |
 | go-json-query / go-json-cn / go-tarball-cn / go-dl-page | 规则5b：`?mode=json` 保留完整 query / 中国镜像入口自我改写规避 / 第二入口 `golang.google.cn/dl/go*` / `/dl/` 下载页边界守卫 | 真 JSON 可解析（`json.load`，2026-09-20 JSONDecodeError 事故形态）/ 真 JSON / gzip `/dl/` 不得命中 `/dl/go*`（200 + HTML） |
 | ubuntu-release / ports-release | 规则6：apt host 交换 | `Origin: Ubuntu` |
@@ -535,7 +548,7 @@ runner 层 only 的原因：gh-proxy 是 runner 环境关心的事，与执行�
 + Dockerfile.310p）是 runner 集群上最重的真实外网负载之一，出网面里过 squid 的
 有四路——catlass 子模块（gitcode.com）、cmake 第三方压缩包
 （gitcode.com/cann-src-third-party，`COMPILE_CUSTOM_KERNELS=1` 即 csrc 缓存
-miss 时触发）、clone vllm（github.com，经 squid 302 就近落到集群内 git-cdn）、
+miss 时触发）、clone vllm（github.com：旧策略经 squid 302→git-cdn，gitSmart 策略经 fallback peer→git-cdn 200）、
 CANN/OBS 静态资产（`ascend-repo.obs` 安装包 + CI 工件桶，2026-10-20
 增补）。本组用真实 commit/tag/REQ_URL/对象键复刻这四路（外网面全量口径）；
 集群内 cache-service（pypi/yum/rustup/crates）已入 NO_PROXY 直连，不测不过
@@ -545,18 +558,24 @@ squid 的流量。
 |---|---|---|---|
 | `ib-catlass` | `git fetch --depth 1` 固定 commit（`CATLASS_COMMIT`，.gitmodules pinned）拉 gitcode.com/cann/catlass（checkout submodules:recursive 形态） | fetch 成功 + 工作区内容落盘（>10 文件）；pinned commit 被托管端拒绝时回退默认分支 depth1（⚠️ 降级数据点，不判失败） | R18 |
 | `ib-tarballs` | cmake REQ_URL 5 个 release 压缩包（abseil-cpp/protobuf/googletest/json/makeself）两遍拉取；明细落 probes.tsv + imagebuild-cache.tsv | 两遍均 2xx + sha256 一致（缓存内容完整性）；Cache-Status 仅留档不判结论（可缓存性取决于 refresh_pattern） | R18 |
-| `ib-vllm-clone` | 直连 github URL `clone --depth 1 -b <tag>`，由 squid 302 → 集群内 git-cdn（2026-11-05 起不再显式 insteadOf 到 gh-proxy）；tag 预检不存在自动取最新 tag | clone 成功 + 工作区 >100 文件 + **stderr 必须出现 `redirecting to ...git-cdn`**（没有 302 判红：clone 走了直连兜底，测不到被测面） | R18 |
+| `ib-vllm-clone` | 直连 github URL `clone --depth 1 -b <tag>`；旧策略由 squid 302 → 集群内 git-cdn（2026-11-05 起不再显式 insteadOf 到 gh-proxy），gitSmart 策略由 fallback peer → git-cdn（200 + `X-Fallback-Proxy: 1`）；tag 预检不存在自动取最新 tag | 先经现有代理（`px_curl`）带 `User-Agent: git/2.43.0` 探针 github upload-pack：旧链路 = `302` 且 Location 命中 `git-cdn`，gitSmart 链路 = `200` + `X-Fallback-Proxy: 1` + 响应体含 `# service=git-upload-pack` 广告；其余（含 308、非 git-cdn 302、无 fallback 头 200）明确判红并打印证据。clone（保留 600s 超时）必须成功 + 工作区 >100 文件：302 模式要求 stderr 出现 `redirecting to ...git-cdn`；gitSmart 模式（`GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1`）要求 trace 命中 `X-Fallback-Proxy: 1` 且不得出现 `redirecting to ...git-cdn`（任一不匹配判红，不允许 clone 直连 origin 默默通过） | R18 |
 | `ib-ascend-obs` | myhuaweicloud OBS 静态资产四类：CANN toolkit `.run`（带 `Referer` 防盗链，Range 32B + HEAD Content-Length）、CI 覆盖率 JSON（Range 首字节）、覆盖率 `outputs.tar.gz`（gzip 魔数；`HEAVY=1` 两遍全量 sha256）、gitleaks 单文件 ELF（`wget --no-check-certificate` 形态，下载后执行 `version`） | Range 必须 206 且魔数正确（`#!` / `{` / `1f8b08` / `7f454c46`）；CANN 包 Content-Length >100MB；HEAVY 两遍 sha256 一致；负样本不存在 key 必须 403/404（R3）；`X-Cache-Lookup`/`Via` 仅留档不判 HIT | R18、R3、F6 |
 
 两层口径：真实构建里 catlass checkout 发生在 runner workspace（build 之前）、
 cmake 拉包、OBS 资产下载与 vllm clone 发生在 build 容器内——runner 层验链路，
-容器层验「CA 信任路径 + 302 就近跳转」下四路全通。参数可覆盖：
+容器层验「CA 信任路径 + 302 就近跳转 / gitSmart fallback」下四路全通。参数可覆盖：
 `CATLASS_COMMIT` / `IB_VLLM_REF` / `OBS_CANN_URL` /
 `OBS_CANN_REFERER` / `OBS_COV_JSON` / `OBS_COV_TGZ` / `OBS_ELF_URL` /
 `OBS_NEG_URL`。重写 helper 无
 OBS 分支（规则 11 把 OBS 划入不重写范围），实际命中规则 12「白名单外原样放行」；
 `acl registry` 仅含 `swr.*` 等镜像仓库域，故 OBS 域名走 `ssl_bump bump all`——
 该阶段是**经 squid MITM 解密但不重写**的样本，不是不过 squid 的直连。
+
+**B1 的 gitSmart 适配（2026-12-30）**：gitSmart 关闭 `urlRewrite.gitCdn` 302 后，github
+upload-pack 由 fallback peer → git-cdn 承载；`ib-vllm-clone` 用带 git UA 的前置探针区分
+`302→git-cdn` 与 `gitSmart fallback 200`，再分别用 clone stderr / `GIT_TRACE_CURL` 断言
+确实走 git-cdn（探针与 clone 证据不一致、或两者均不匹配均判红）。**W11（rust manifest
+与 `.toml.sha256` 一致性）由 PR #62 另行处理，本分支不包含。**
 
 ### cabundle 组（no_proxy × CA 注入矩阵，R19，runner + 容器两层）
 

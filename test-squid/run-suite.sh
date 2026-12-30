@@ -795,34 +795,54 @@ ck_get_inv() {  # name url want_code grep_pat —— direct 策略位：镜像�
 # 这里用 GIT_CONFIG_GLOBAL/SYSTEM=/dev/null 剥掉 insteadOf，让 URL 原样交给 squid，
 # 再断言落点确实是 gh-proxy（响应头 Server: elb / X-Using-Nginx-Controller）；
 # 真 clone 负责覆盖 POST /git-upload-pack 分支（① 的 GET 探头覆盖不到）。
+# 2026-12-30 gitSmart 适配：github upload-pack 走 fallback peer → nginx → git-cdn 时，
+# 响应是 200 + X-Fallback-Proxy: 1（不再 302）；git-cdn 的 redirect_browsers() 对非 git UA
+# 返回 308，故探针统一带 User-Agent: git/2.43.0（与真实 git 客户端一致）。合法落点：
+#   ① 旧 gitCdn 302，Location 命中集群 git-cdn（任意 policy）；
+#   ② gitSmart fallback 200 + X-Fallback-Proxy: 1 + 响应体是 git-upload-pack 广告；
+#   ③ 非 gitSmart 的 200：direct 直连源站 / rewrite-fallback 落 gh-proxy（原规则不变）。
+# 308、302 非 git-cdn、200 无 fallback 头且不满足③、fallback 200 但不是 git 广告均判红。
 GH_GIT_REWRITE_REPO="${GH_GIT_REWRITE_REPO:-https://github.com/minghuaslab/flash-attention-npu.git}"
 ck_git_rewrite() {
     local repo="$GH_GIT_REWRITE_REPO" wd="$RESULTS_DIR/git-rewrite" hdr="$RESULTS_DIR/parity-hdr"
-    local code sig url="${repo%/}/info/refs?service=git-upload-pack"
-    rm -rf "$wd"; mkdir -p "$wd"
+    local body="$RESULTS_DIR/parity-git-info-refs.body"
+    local code sig url="${repo%/}/info/refs?service=git-upload-pack" loc
+    rm -rf "$wd"; mkdir -p "$wd"; rm -f "$hdr" "$body"
 
     # ① 落点断言（GET 分支）：gh-proxy 响应带 Server: elb / X-Using-Nginx-Controller，
     #    origin 直连是 Server: GitHub-Babel
-    code=$(curl -sS -D"$hdr" -o /dev/null -w '%{http_code}' --max-time 90 \
+    code=$(curl -sS -D"$hdr" -o "$body" -w '%{http_code}' --max-time 90 \
+        -A 'git/2.43.0' \
         -H 'Accept: application/x-git-upload-pack-advertisement' "$url" 2>>"$RESULTS_DIR/parity.log")
     sig=$(grep -iE '^(server|x-using-nginx-controller):' "$hdr" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
     # 新策略（PR #2470，gy-006）：client-first bump 下 rewrite 到 http 会被 Squid 强制
     # TLS 打挂，改为 helper 对初始 GET 返回 302，把 clone 就近甩到集群内 git-cdn。
-    # 判定：302 + Location 命中 git-cdn base = 重写生效。
-    if [ "$REWRITE_POLICY" != "direct" ] && [ "$code" = "302" ]; then
-        local loc
+    # 判定：302 + Location 命中 git-cdn base = 重写生效（对任何 policy 都合法；
+    # direct 集群启用 gitCdn 302 同理，非 git-cdn 的 Location 仍判红）。
+    if [ "$code" = "302" ]; then
         loc=$(grep -i '^location:' "$hdr" 2>/dev/null | tr -d '\r' | sed 's/^[Ll]ocation: *//')
         case "$loc" in
             *git-cdn-service*.svc.cluster.local:8000*)
-                echo "✓ git-info-refs 302 → git-cdn（新策略生效：$loc）"; P_PASS=$((P_PASS+1)); return 0 ;;
+                echo "✓ git-info-refs 302 → git-cdn（policy=$REWRITE_POLICY；Location: $loc）"; P_PASS=$((P_PASS+1)); return 0 ;;
             *)
-                echo "✗ git-info-refs 302 但 Location 未命中 git-cdn（$loc）"; P_FAIL=$((P_FAIL+1)); return 1 ;;
+                echo "✗ git-info-refs 302 但 Location 未命中 git-cdn（policy=$REWRITE_POLICY；Location: $loc）"; P_FAIL=$((P_FAIL+1)); return 1 ;;
         esac
     fi
     if [ "$code" != "200" ]; then
-        echo "✗ git-info-refs GET=$code 期望=200（$sig）"; P_FAIL=$((P_FAIL+1)); return 1
+        loc=$(grep -i '^location:' "$hdr" 2>/dev/null | tr -d '\r' | sed 's/^[Ll]ocation: *//')
+        echo "✗ git-info-refs GET=$code 期望=200（policy=$REWRITE_POLICY；$sig${loc:+；Location: $loc}）"; P_FAIL=$((P_FAIL+1)); return 1
     fi
-    if [ "$REWRITE_POLICY" = direct ]; then
+    # ② gitSmart：github upload-pack 经 fallback peer → nginx → git-cdn，200 且带
+    #    X-Fallback-Proxy: 1；必须是 git-upload-pack 广告，避免任意 200 被误接受。
+    if grep -qi '^x-fallback-proxy: *1' "$hdr" 2>/dev/null; then
+        if grep -aq '# service=git-upload-pack' "$body" 2>/dev/null; then
+            echo "✓ git-info-refs → fallback git-cdn（gitSmart：200 + X-Fallback-Proxy: 1 + git-upload-pack 广告；$sig）"
+            P_PASS=$((P_PASS+1))
+        else
+            echo "✗ git-info-refs 200 + X-Fallback-Proxy: 1 但响应体不是 git-upload-pack 广告（$sig）← gitSmart 链路异常"
+            P_FAIL=$((P_FAIL+1)); return 1
+        fi
+    elif [ "$REWRITE_POLICY" = direct ]; then
         if grep -qiE 'x-using-nginx-controller: true|^server: elb' "$hdr"; then
             echo "✗ git-info-refs 落到 gh-proxy（$sig）← direct 策略下被误重写"; P_FAIL=$((P_FAIL+1)); return 1
         fi
@@ -835,7 +855,7 @@ ck_git_rewrite() {
         fi
     fi
 
-    # ② 真 clone（POST /git-upload-pack 分支）：浅克隆 + blob 过滤（约 140K，不拉大文件）
+    # ③ 真 clone（POST /git-upload-pack 分支）：浅克隆 + blob 过滤（约 140K，不拉大文件）
     if git_to "$GIT_OP_TIMEOUT" env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
         GIT_TERMINAL_PROMPT=0 git clone --depth 1 --filter=blob:none --no-checkout \
         "$repo" "$wd/clone" >"$wd/clone.log" 2>&1 \
@@ -3216,16 +3236,19 @@ ib-tarballs() {
     return 0
 }
 
-# ③ vllm clone：大 pack 吞吐通道。链路 = squid 对 github.com 返回 302 →
-#    客户端就近落到集群内 git-cdn（PR #2470），不再显式 insteadOf 到 gh-proxy
+# ③ vllm clone：大 pack 吞吐通道。两条合法链路：
+#    - 旧策略：squid 对 github.com 初始 GET 返回 302 → 客户端就近落到集群内 git-cdn（PR #2470）；
+#    - gitSmart（PR #3638）：gitCdn 302 关闭，github upload-pack 经 fallback peer → nginx →
+#      git-cdn，返回 200 + X-Fallback-Proxy: 1（clone 不再出现 redirecting to git-cdn）。
+#    先用带 git UA 的 upload-pack 探针判定当前集群链路，再按链路分别断言 clone 确实走
+#    git-cdn；两者都不匹配即判红（不允许 clone 默默直连 origin 通过）。
 ib-vllm-clone() {
-    local dir="$RESULTS_DIR/vllm-clone" ref="$IB_VLLM_REF" err="$RESULTS_DIR/vllm-clone.err" n redirect
+    local dir="$RESULTS_DIR/vllm-clone" ref="$IB_VLLM_REF" err="$RESULTS_DIR/vllm-clone.err"
+    local probe_url="https://github.com/vllm-project/vllm.git/info/refs?service=git-upload-pack"
+    local probe_hdr="$RESULTS_DIR/ib-vllm-probe.hdr" probe_body="$RESULTS_DIR/ib-vllm-probe.body"
+    local probe_err="$RESULTS_DIR/ib-vllm-probe.err" probe_code probe_loc probe_sig path="" n redirect fb_hits
     rm -rf "$dir"
-    # 2026-11-05 起不再显式 insteadOf → gh-proxy：由 squid 对 github.com 返回 302，
-    # 客户端就近落到集群内 git-cdn（PR #2470）。本阶段判定「链路真的由 302 承载」——
-    # 没出现 redirecting → git-cdn 就判红（302 策略未生效，clone 走了直连兜底，
-    # 测到的不是被测面）。
-    echo "--- github.com/vllm-project/vllm --depth 1 -b $ref（期望 squid 302 → git-cdn）---"
+    echo "--- github.com/vllm-project/vllm --depth 1 -b $ref（探针判定 302→git-cdn 或 gitSmart fallback 200）---"
     # tag 预检：Dockerfile 用固定 VLLM_TAG；上游发版后旧 tag 不存在则改用最新 tag
     if ! git ls-remote --exit-code --tags https://github.com/vllm-project/vllm "refs/tags/$ref" >/dev/null 2>&1; then
         ref=$(git ls-remote --tags https://github.com/vllm-project/vllm \
@@ -3233,20 +3256,67 @@ ib-vllm-clone() {
         [ -n "$ref" ] || { echo "❌ vllm tag 预检失败（$IB_VLLM_REF 不存在且取不到最新 tag）"; return 1; }
         echo "⚠️ 指定 tag $IB_VLLM_REF 不存在，改用最新 tag $ref"
     fi
-    if ! timeout 600 git clone --depth 1 -b "$ref" \
+    # 带 git UA（git-cdn redirect_browsers() 对非 git UA 返 308），经现有代理（px_curl）判定链路。
+    rm -f "$probe_hdr" "$probe_body" "$probe_err"
+    probe_code=$(px_curl -A 'git/2.43.0' -D "$probe_hdr" -o "$probe_body" -w '%{http_code}' \
+        -H 'Accept: application/x-git-upload-pack-advertisement' "$probe_url" 2>"$probe_err")
+    probe_code=${probe_code:-000}
+    probe_loc=$(grep -i '^location:' "$probe_hdr" 2>/dev/null | tr -d '\r' | sed 's/^[Ll]ocation: *//')
+    probe_sig=$(grep -iE '^(server|x-fallback-proxy|location):' "$probe_hdr" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
+    if [ "$probe_code" = "302" ]; then
+        case "$probe_loc" in
+            *git-cdn*)
+                path="gitcdn302"
+                echo "  - 链路探针：302 → git-cdn（$probe_loc）" ;;
+            *)
+                echo "❌ vllm clone 前置探针：302 但 Location 未命中 git-cdn（Location: ${probe_loc:-无}；$probe_sig）"
+                return 1 ;;
+        esac
+    elif [ "$probe_code" = "200" ] && grep -qi '^x-fallback-proxy: *1' "$probe_hdr" 2>/dev/null; then
+        if grep -aq '# service=git-upload-pack' "$probe_body" 2>/dev/null; then
+            path="gitsmart"
+            echo "  - 链路探针：gitSmart fallback 200 + X-Fallback-Proxy: 1（$probe_sig）"
+        else
+            echo "❌ vllm clone 前置探针：200 + X-Fallback-Proxy: 1 但响应体不是 git-upload-pack 广告（$probe_url）"
+            return 1
+        fi
+    else
+        echo "❌ vllm clone 前置探针：github upload-pack 既非旧 302→git-cdn 也非 gitSmart fallback 200（HTTP=$probe_code；$probe_sig）"
+        head -3 "$probe_err" 2>/dev/null | sed 's/^/    /'
+        return 1
+    fi
+    # clone 带 GIT_TRACE_CURL（仅请求行/响应头，不落数据）：旧 302 链路看 stderr 的
+    # redirecting→git-cdn；gitSmart 链路看 trace 里的 X-Fallback-Proxy 命中。
+    if ! timeout 600 env GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
+        git clone --depth 1 -b "$ref" \
         https://github.com/vllm-project/vllm "$dir" 2>"$err"; then
         echo "❌ vllm clone 失败：$(head -c 200 "$err" | tr '\n' ' ')"
         return 1
     fi
-    if ! grep -qi 'redirecting to .*git-cdn' "$err"; then
-        echo "❌ vllm clone 未出现 302 → git-cdn 跳转（squid 302 策略未生效，clone 走了直连兜底）"
-        head -3 "$err" | sed 's/^/    /'
-        return 1
+    if [ "$path" = "gitcdn302" ]; then
+        if ! grep -qi 'redirecting to .*git-cdn' "$err"; then
+            echo "❌ vllm clone 未出现 302 → git-cdn 跳转（探针=302→git-cdn；clone 走了直连兜底或链路变化）"
+            head -3 "$err" | sed 's/^/    /'
+            return 1
+        fi
+        redirect=$(grep -i 'redirecting to' "$err" | head -1 | sed 's/.*redirecting to //')
+    else
+        fb_hits=$(grep -aic 'x-fallback-proxy: *1' "$err" 2>/dev/null || true)
+        if [ "${fb_hits:-0}" -lt 1 ]; then
+            echo "❌ vllm clone trace 未命中 X-Fallback-Proxy: 1（探针=gitSmart fallback 200；clone 可能直连 origin 或链路异常）"
+            head -3 "$err" | sed 's/^/    /'
+            return 1
+        fi
+        if grep -qi 'redirecting to .*git-cdn' "$err"; then
+            echo "❌ vllm clone 出现 302 → git-cdn 跳转，与前置探针（gitSmart fallback 200）不一致"
+            head -3 "$err" | sed 's/^/    /'
+            return 1
+        fi
+        redirect="gitSmart fallback（trace X-Fallback-Proxy 命中 $fb_hits 次）"
     fi
-    redirect=$(grep -i 'redirecting to' "$err" | head -1 | sed 's/.*redirecting to //')
     n=$(find "$dir" -type f -not -path '*/.git/*' | wc -l)
     [ "$n" -gt 100 ] || { echo "❌ vllm 工作区仅 $n 个文件，clone 不完整"; return 1; }
-    echo "✅ vllm@$ref clone 完成：$n 个文件（302 → $redirect）"
+    echo "✅ vllm@$ref clone 完成：$n 个文件（$redirect）"
 }
 
 # ④ OBS 静态资产：CANN 安装包 + CI 覆盖率工件 + 代码扫描二进制（R18 镜像构建外网面）
