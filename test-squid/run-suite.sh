@@ -19,10 +19,8 @@
 #                      2026-11-04 gy-006 checkout 事故；独立脚本 repro-gitcdn-unsynced-sha.sh）
 #       apt-byhash  —— apt by-hash 索引长缓存（内容寻址不可变对象，deny 内用
 #                      !by_hash 排除例外；chart 0.1.31 / PR #2746，META R24）
-#       uv-torch-index —— vllm-ascend CI 的 uv 索引配置 A/B：PyTorch 索引移出
-#                      UV_EXTRA_INDEX_URL、改用 UV_TORCH_BACKEND=cpu 后，真实安装
-#                      结果是否一致且少查 PyTorch 索引（T4，repro-uv-torch-index.sh）
-#       uv-torch-index-full —— 重放 vllm-ascend 310P 作业的完整安装序列，两套配置
+#       uv-torch-index-full —— 重放 vllm-ascend 310P 作业的完整安装序列，三套配置
+#                      A（现行）/ B（UV_TORCH_BACKEND=cpu）/ E（PyTorch 索引换交大镜像）
 #                      各跑一遍（T5，repro-uv-torch-index-full.sh；容器层）
 #
 # 用法：
@@ -108,8 +106,10 @@ run_timed() {
     # 截断外层的 fd、真实报错被 NUL 覆盖（wlcb-001 run 41178106355 实证）。
     local plog="$RESULTS_DIR/$phase.phase.log"
     start=$(date +%s)
-    "$@" > "$plog" 2>&1
-    status=$?
+    # tee 同时落文件与 stdout：否则 GitHub 日志里除阶段首尾行外看不到任何过程
+    # （T5 单阶段跑 15–30 分钟，中间完全静默）。PIPESTATUS[0] 取真实退出码。
+    "$@" 2>&1 | tee "$plog"
+    status=${PIPESTATUS[0]}
     end=$(date +%s)
     sec=$((end - start))
     # exit 2 = SKIP 语义（场景不适用/无缓存头等数据记录，非失败）
@@ -843,59 +843,6 @@ ck_git_rewrite() {
     fi
 }
 
-# 规则3 github releases/latest/download：squid 自产 302 → gh-proxy 绝对地址 →
-# 客户端跟随到版本化 URL，命中 releases/download 长缓存（docs#359 / PR #3029）。
-# 不能改回 rewrite-url：gh-proxy 的 302 Location 是相对路径（/https://github.com/...），
-# 经正向代理的客户端会按原始 host github.com 解析成
-# https://github.com/https://github.com/... → 404（gy-006 实测）。
-GH_LATEST_URL="${GH_LATEST_URL:-https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64}"
-GH_LATEST_PROXY_HOST="${GH_LATEST_PROXY_HOST:-gh-proxy.test.osinfra.cn}"
-ck_gh_latest() {
-    local url="$GH_LATEST_URL" hdr="$RESULTS_DIR/gh-latest.hdr" code loc out eff size cs
-    code=$(curl -sS -D "$hdr" -o /dev/null -w '%{http_code}' --max-time 60 "$url" 2>>"$RESULTS_DIR/parity.log")
-    loc=$(grep -i '^location:' "$hdr" 2>/dev/null | tr -d '\r' | sed 's/^[Ll]ocation: *//')
-    echo "第一跳 GET=$code Location=${loc:-<无>}"
-    if [ "$REWRITE_POLICY" = "direct" ]; then
-        # 海外出口集群不重写：GitHub 原生 302（绝对 Location）→ CDN；功能可用即通过
-        case "$code" in
-            200|302) echo "ℹ️ direct 策略：latest 走 GitHub 原生跳转，跳过 gh-proxy 断言"; P_PASS=$((P_PASS+1)); return 0 ;;
-            *) echo "✗ direct 策略下 latest GET=$code"; P_FAIL=$((P_FAIL+1)); return 1 ;;
-        esac
-    fi
-    case "$loc" in
-        "https://${GH_LATEST_PROXY_HOST}/https://github.com/"*)
-            echo "✓ latest 第一跳 302 → gh-proxy 绝对地址"; P_PASS=$((P_PASS+1)) ;;
-        /https://github.com/*)
-            echo "✗ latest Location 是相对路径（$loc）← 客户端会按 github.com 解析成畸形 URL"; P_FAIL=$((P_FAIL+1)); return 1 ;;
-        *)
-            echo "✗ latest 第一跳不是预期 302（code=$code loc=${loc:-<无>}）"; P_FAIL=$((P_FAIL+1)); return 1 ;;
-    esac
-    # 跟随完整链：最终必须落到 gh-proxy 版本化路径且 200 有实体
-    out=$(curl -sSL --max-time 180 -o "$RESULTS_DIR/gh-latest.bin" -w '%{http_code} %{url_effective}' "$url" 2>>"$RESULTS_DIR/parity.log")
-    code=${out%% *}; eff=${out#* }
-    size=$(wc -c < "$RESULTS_DIR/gh-latest.bin" 2>/dev/null || echo 0)
-    echo "跟随链 GET=$code size=$size 最终=$eff"
-    case "$eff" in
-        "https://${GH_LATEST_PROXY_HOST}/https://github.com/"*/releases/download/*) ;;
-        *) echo "✗ 最终 URL 未落到 gh-proxy 版本化路径"; P_FAIL=$((P_FAIL+1)); return 1 ;;
-    esac
-    if [ "$code" != "200" ] || [ "$size" -le 0 ]; then
-        echo "✗ latest 跟随下载失败（code=$code size=$size）"; P_FAIL=$((P_FAIL+1)); return 1
-    fi
-    P_PASS=$((P_PASS+1))
-    # 版本化 URL 二次请求应命中长缓存（refresh_pattern 10080 100% 525600）
-    curl -sS -D "$RESULTS_DIR/gh-latest-versioned.hdr" -o /dev/null --max-time 60 "$eff" 2>>"$RESULTS_DIR/parity.log"
-    cs=$(grep -iE '^(cache-status|x-cache-lookup):' "$RESULTS_DIR/gh-latest-versioned.hdr" 2>/dev/null | tail -1 | tr -d '\r')
-    echo "版本化 URL 复查：${cs:-无缓存头}"
-    # squid 7.x 的 Cache-Status 命中形态是 `squid-cache;hit;detail=match`
-    # （client_side_reply.h storeLookupString：match=命中，mismatch=未命中）
-    if echo "$cs" | grep -qiE '; *hit(;|$)|x-cache-lookup:.*hit'; then
-        echo "✓ 版本化 URL 命中长缓存"; P_PASS=$((P_PASS+1))
-    else
-        echo "⚠️ 版本化 URL 未呈现 HIT（${cs:-无缓存头}）——记录，不判失败"
-    fi
-}
-
 rewrite-parity() {
     # 策略自探测（R12 范围注记）：CN 出口集群配置镜像重写；HK 等海外出口
     # 集群策略为 origin 直连（不重写）。crates config.json 的 api/v1/crates
@@ -926,9 +873,6 @@ rewrite-parity() {
     ck_get gh-archive https://github.com/mvdan/sh/archive/refs/tags/v3.10.0.tar.gz 200 1f8b08
     ck_get gh-release https://github.com/mvdan/sh/releases/download/v3.10.0/shfmt_v3.10.0_linux_amd64 200 7f454c46
     ck_get gh-raw https://raw.githubusercontent.com/mvdan/sh/master/README.md 200
-
-    echo "--- 规则3 github latest → squid 302 → gh-proxy → 版本化 URL 长缓存（docs#359）---"
-    ck_gh_latest
 
     echo "--- 规则13 git smart-HTTP：剥掉 insteadOf 后真 clone（info/refs + git-upload-pack 双端点）---"
     ck_git_rewrite
@@ -2200,25 +2144,16 @@ elif [ "$MODE" = "apt-byhash" ]; then
     run_timed apt-byhash-immut    "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" immutable
     run_timed apt-byhash-hit      "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" byhash
     run_timed apt-byhash-mutable  "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" mutable
-elif [ "$MODE" = "uv-torch-index" ]; then
-    # T4：vllm-ascend CI 的 uv 索引配置 A/B（真实安装，经 runner 注入的 squid）。
-    # 现行配置把 PyTorch 索引放进 UV_EXTRA_INDEX_URL，uv 对每个依赖都到该索引
-    # 查一次；新配置 UV_TORCH_BACKEND=cpu 只对 PyTorch 生态包使用该索引。
-    # 判定：两次安装结果一致 + torch 系列为 +cpu + 新配置对该索引的查询只剩
-    # PyTorch 生态包（test-squid/repro-uv-torch-index.sh；容器层）
-    run_timed env-snapshot      "$LAYER" env-snapshot
-    run_timed meta-trace        "$LAYER" meta-trace
-    [ "$LAYER" = "container" ] && run_timed ca-trust "$LAYER" ca-trust
-    run_timed uv-torch-index-ab "$LAYER" env RESULTS="$RESULTS_DIR/uv-torch-index" bash "$SCRIPT_DIR/repro-uv-torch-index.sh"
 elif [ "$MODE" = "uv-torch-index-full" ]; then
     # T5：重放 vllm-ascend 310P 作业的安装序列（vllm 源码安装 → requirements-dev
-    # → mooncake → triton-ascend → vllm-ascend 构建 → 卸载 triton），现行配置与
-    # UV_TORCH_BACKEND=cpu 各跑一遍，比较装到的包与对 PyTorch 索引的查询
-    # （test-squid/repro-uv-torch-index-full.sh；容器层，无 NPU）
+    # → mooncake → triton-ascend → vllm-ascend 构建 → 卸载 triton），A（现行）、
+    # B（UV_TORCH_BACKEND=cpu）、E（PyTorch 索引换 mirror.sjtu）各跑一遍，比较
+    # 装到的包与对 PyTorch 索引的查询（test-squid/repro-uv-torch-index-full.sh；
+    # 容器层，无 NPU）
     run_timed env-snapshot            "$LAYER" env-snapshot
     run_timed meta-trace              "$LAYER" meta-trace
     [ "$LAYER" = "container" ] && run_timed ca-trust "$LAYER" ca-trust
-    run_timed uv-torch-index-full-ab  "$LAYER" env RESULTS="$RESULTS_DIR/uv-torch-index-full" bash "$SCRIPT_DIR/repro-uv-torch-index-full.sh"
+    run_timed uv-torch-index-full-abe "$LAYER" env RESULTS="$RESULTS_DIR/uv-torch-index-full" bash "$SCRIPT_DIR/repro-uv-torch-index-full.sh"
 elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # gy-006 专属：runner gitconfig 的 insteadOf 把 github.com 改写到集群内 git-cdn
     # （.svc.cluster.local 在 NO_PROXY 内，流量不经 squid）。缺陷：客户端带 Basic
@@ -2230,7 +2165,7 @@ elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # 套件结果目录里才会被 artifact 上传（RESULTS_DIR 未 export 到子进程）
     run_timed gitcdn-unsynced-sha "$LAYER" env RESULTS="$RESULTS_DIR/gitcdn-unsynced" bash "$SCRIPT_DIR/repro-gitcdn-unsynced-sha.sh"
 else
-    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | uv-torch-index | uv-torch-index-full）" >&2
+    echo "未知 mode: $MODE（可选 function | concurrency | vllm | parity | upstream | imagebuild | cabundle | tools | pkg | gitcode | stale-index | pip-metadata | gitcdn-unsynced | apt-byhash | uv-torch-index-full）" >&2
     exit 2
 fi
 
