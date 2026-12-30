@@ -83,7 +83,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | W3 | no_proxy × CA 注入矩阵（排他/union/追加、直连域绕行） | `run-suite.sh --mode cabundle` | test-squid / cabundle、container-cabundle（W3-c） | 默认（`bundle_fix`、`np_strict`） | TLS-FAIL / NO_PROXY-MISS 判红 |
 | W4 | 各种 git 远端命令是否都走 squid 302 → git-cdn | `repro-git-302.sh` | test-git302 / git302 | 默认 | 真实 git 命令 rc=0 且 redirecting to git-cdn |
 | W5 | 子模块是否不被浅克隆截断（腿 D） | workflow 内联 `git submodule` 步骤 | test-submodule-legd / submodule-legd | `submodules`、`repo` | 子模块提交完整可取 |
-| W8 | squid.fallbackProxy 回退 input URL 是否全路径回退成功（默认 3 input；hk-001 等 4-input 集群另含 mirrors.huaweicloud pypi；客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；A4 按第 4 input 探测自适应（4-input 正向 header+真实包，3-input 负向直连 200 无头）；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；非 fallback 策略整阶段 SKIP |
+| W8 | squid.fallbackProxy 回退 input URL 是否全路径回退成功（fallback 输入 = PyTorch `/whl/cpu`、`/pytorch-wheels/`、`/pypi-packages/` 与 mirror.sjtu；hk-001 等 4-input 集群另含 mirrors.huaweicloud pypi；**rust/crates 不在 fallback**，2026-12-29 移除；客户端路径 + 上游 tier 可达性） | `run-suite.sh --mode fallback`（phase `fallback-paths` / `fallback-tiers`） | test-squid / fallback | 默认（单跑 `only=w8` / `only=fallback`） | A：200/206 + `X-Fallback-Proxy: 1` + 内容/归一化全绿；A4 按第 4 input 探测自适应（4-input 正向 header+真实包，3-input 负向直连 200 无头）；B：tier 异常业务码/内容判红，连接不可达/已知 403/404 记 WARN；rust/crates tier 仅作上游直连可达性参考；非 fallback 策略整阶段 SKIP |
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP；`tool-hf` 失败亦记 SKIP，见 tools 组） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
@@ -229,17 +229,24 @@ gy-006 的 squid 启用 `url_rewrite_program`：客户端零镜像配置，官�
 ### fallback 组（squid.fallbackProxy 回退代理，W8）
 
 被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3499 （chart 0.1.46，
-gy-006 revision 171）。`squid.fallbackProxy` 默认接管**三个 input URL**（国内集群 gy-006 等，
-rust 含 crates）；第 4 个 input 由 `squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled`
-单独控制（默认 false，仅 hk-001 等 4-input 集群开启）。其余源仍走 urlRewrite helper（无 fallback）：
+gy-006 revision 171）。`squid.fallbackProxy` 接管以下 input URL（进同 Pod nginx sidecar，
+响应带 `X-Fallback-Proxy: 1`）：
 
 1. `https://download.pytorch.org/whl/cpu`（索引、canonical wheel、`/pytorch-wheels/`、依赖页 `/pypi-packages/`）；
-2. rust（含 crates）：`static.rust-lang.org`、`sh.rustup.rs`、`index.crates.io`、`static.crates.io`；
-3. `https://mirror.sjtu.edu.cn` 的 `/pytorch-wheels/` 与 `/pypi-packages/`（域名 AND 路径 ACL）；
-4. （可选，4-input 集群）`https://mirrors.huaweicloud.com` 的 `/repository/pypi/simple/` 与 `/repository/pypi/packages/`。
+2. `https://mirror.sjtu.edu.cn` 的 `/pytorch-wheels/` 与 `/pypi-packages/`（域名 AND 路径 ACL）；
+3. （可选，旧称第 4 input，4-input 集群）`https://mirrors.huaweicloud.com` 的 `/repository/pypi/simple/` 与 `/repository/pypi/packages/`，由 `squid.fallbackProxy.mirrorsHuaweicloudPypi.enabled` 单独控制（默认 false，仅 hk-001 等 4-input 集群开启）。
 
-策略自适应：脚本用 `X-Fallback-Proxy: 1` 识别 fallback 策略（cache-buster 探测，避免旧缓存
-干扰）；rewrite / direct 集群两个 phase 直接 `exit 2` → run_timed 记 SKIP、job 绿。fallback
+**rust/crates 不在 fallback**（2026-12-29 移出）：`static.rust-lang.org`、`sh.rustup.rs`、
+`index.crates.io`、`static.crates.io` 不再由 sidecar 接管；国内镜像集群回 urlRewrite helper
+旧行为（rustup → 华为云 `/rustup/`、crates → rsproxy.cn），hk-001 直连官方源。移除原因：rustup
+manifest `.toml` 与 `.toml.sha256` 必须同源且逐字节一致，fallback 归一化改写 URL 会触发校验和
+不一致事故。其余源仍走 urlRewrite helper（无 fallback）。原 A3（rust/crates 客户端断言）随之
+删除并保留 A3 编号空缺；当前旧 chart（rust 仍走 fallback）与新 chart（rust 回 helper/直连）下
+W8 均通过（不再校验 rust/crates 路径的 fallback 头）。
+
+策略自适应：脚本用 `X-Fallback-Proxy: 1` 识别 fallback 策略（cache-buster 探测 PyTorch /
+mirror.sjtu 两个稳定 fallback input，不依赖已移出的 rust/crates，避免旧缓存干扰）；
+rewrite / direct 集群两个 phase 直接 `exit 2` → run_timed 记 SKIP、job 绿。fallback
 集群内 A4 再按第 4 input 是否启用自适应：用时间戳 query（cache-buster）+ `Cache-Control: no-cache`
 探测 `mirrors.huaweicloud.com/repository/pypi/simple/requests/`，带 fallback 头即 4-input
 （正向断言），否则按 3-input 处理（负向断言，不判红）。
@@ -252,20 +259,22 @@ rust 含 crates）；第 4 个 input 由 `squid.fallbackProxy.mirrorsHuaweicloud
 | DPO canonical wheel（版本从 `/whl/cpu/torch/` 页面动态解析，取最新 `torch-2.x+.*x86_64.whl`） | Range `0-10` 必须 206（无 3xx 逃逸）+ fallback 头 + ZIP 魔数 `504b0304` |
 | DPO 依赖页 `/whl/cpu/filelock/` + 解析出的 root-relative `/pypi-packages/...`（去 `#sha256`） | 依赖页 200 + fallback 头；包 Range 0-10 → 206 + fallback 头 + ZIP 魔数 |
 | mirror.sjtu 输入：`/pytorch-wheels/cpu/`、`/pytorch-wheels/cpu/torch/`、`/pytorch-wheels/cpu/<wheel>`、依赖页 `/pypi-packages/...` | 200/206 + fallback 头 + 页面无禁止绝对链接；跨 mirror→ftp→s3 内部跟随，客户端不见 3xx |
-| rust：`channel-rust-stable.toml` | 200 + fallback 头；所有 `url`/`xz_url` 必须是 `https://static.rust-lang.org/`，无 `repo.huaweicloud.com/rustup` / `mirrors.ustc.edu.cn/rust-static` / `mirrors.huaweicloud.com/rustup` |
-| rust：manifest 解析出的 dist tarball；`/rustup/dist/x86_64-unknown-linux-gnu/rustup-init` | Range 0-10 → 206 + fallback 头 + gzip / ELF 魔数；`rustup-init` 不断言版本/大小（华为云可能旧版） |
-| `sh.rustup.rs` | 200 + fallback 头 + 内容含 `rustup-init` |
-| crates：`index.crates.io/config.json`、`/se/rd/serde`、`/crates/serde/<ver>/download`、canonical `/crates/serde/serde-<ver>.crate` | config.json `dl == https://static.crates.io/crates`；sparse index 含 `"vers"`；版本取最新非 yank；两个对象 Range 0-10 → 206 + fallback 头 + gzip 魔数 |
 | mirrors.huaweicloud 输入（4-input 集群；cache-buster 探测带 fallback 头）：`/repository/pypi/simple/requests/` + 解析出的 `../../packages/...` 真实包 | 200 + fallback 头；包 Range 0-10 → 206 + fallback 头 + 对应魔数（tar.gz gzip / zip） |
 | mirrors.huaweicloud 输入（3-input 集群；探测无 fallback 头）：`/repository/pypi/simple/requests/` | 负向断言：直连 200 + 内容含 `../../packages/` + **无** `X-Fallback-Proxy`；不解析 packages；日志输出 `⏭️ A4 第 4 input 未启用（3-input 集群）…` 并计入 pass |
 | 负向（helper 边界）：`pypi.org/simple/requests/`、`registry.npmjs.org/lodash`、`repo.openeuler.org/.../repomd.xml`、`mirrors.huaweicloud.com/openeuler/.../repomd.xml`、`mirror.sjtu.edu.cn/` | 200 且**无** `X-Fallback-Proxy`；pypi 页还须为 helper 镜像形态 `../../packages/` 且无 `files.pythonhosted.org` |
 
-A 阶段条数：4-input 集群 `pass=29`；3-input 集群 `pass=28`（A4 只记 1 条负向直连断言）。
+A3（rust/crates 客户端检查）已于 2026-12-29 移除：旧版覆盖 `channel-rust-stable.toml` URL 归一化、
+dist tarball/rustup-init 对象、`sh.rustup.rs`、crates config/index/download/canonical；新 chart
+下这些 host 不再走 fallback，旧 chart 下也不再做 fallback 头断言。
 
-缓存规避：可变索引（simple / config.json / manifest / PyTorch index 页）带
-`Cache-Control: no-cache` 复验；对象用 Range 0-10；canonical wheel 与 crates 版本分别从
-`/whl/cpu/torch/` 与 sparse index 动态取最新（通常 MISS）；每条请求日志打印 URL、HTTP code、
-`X-Fallback-Proxy` 有无、Cache-Status 与内容检查结果。
+A 阶段条数：4-input 集群 `pass=19`；3-input 集群 `pass=18`（A4 只记 1 条负向直连断言；
+rust/crates 移出前为 29/28，原 A3 贡献 10 条）。
+
+缓存规避：可变索引（simple / PyTorch index 页）带 `Cache-Control: no-cache` 复验；对象用
+Range 0-10；canonical wheel 从 `/whl/cpu/torch/` 页面动态取最新（通常 MISS）；每条请求日志
+打印 URL、HTTP code、`X-Fallback-Proxy` 有无、Cache-Status 与内容检查结果。B 段 rust tier
+所需的 serde 版本与 rust dist 路径由 `fallback-tiers` 直连 USTC sparse index / 华为云
+manifest 自行获取（不依赖 A 段产物）。
 
 **B. 上游 tier 可达性**（`fallback-tiers`）：runner 侧无故障注入机制（不改集群配置；fallback
 触发逻辑由 chart 单测 + 本地强制失败注入覆盖），因此对每条 tier 实际 URL 用
@@ -278,12 +287,18 @@ DPO `/pypi-packages/` 403/404）记 WARN；预期 200/206 却返回异常业务�
 与第 4 input 是否启用无关；3-input 集群下 `hw-simple-requests.body` 仍由 A4 直连取得并供
 `FB_HW_PKG_PATH` 解析。
 
+**rust/crates 已不在 fallback 输入**（2026-12-29 移出），B2/B3 的 rust/crates tier 保留为
+上游直连可达性参考（不要求 fallback 头、不参与回退链断言）。B 阶段现状（gy-006）：
+`pass=42 fail=0 warn=3`（3 条 WARN = USTC rust dist tarball 403、USTC `/pypi/packages/` 403、
+DPO `/pypi-packages/` 403）。
+
 - PyTorch：mirror index/wheel（302→ftp）、ftp index/torch/wheel（301→s3）、s3 wheel（206）、
   DPO index/包页/wheel（200/206）、`files.pythonhosted.org/packages/...`（206）；
-- rust：华为云 / USTC / 官方 manifest（200）；华为云 / USTC / 官方 dist tarball（华为云/官方 206，
-  USTC 已知 403）；rustup-init 三 tier（200/206）；`rustup-init.sh` 三 tier（200）；
-- crates：rsproxy / USTC / 官方 config 与 sparse index（200）；同一 serde 版本的 USTC / 阿里云
-  download、NJU canonical、官方 download / canonical（206）；
+- rust（仅直连可达性参考）：华为云 / USTC / 官方 manifest（200）；华为云 / USTC / 官方 dist
+  tarball（华为云/官方 206，USTC 已知 403）；rustup-init 三 tier（200/206）；`rustup-init.sh`
+  三 tier（200）；
+- crates（仅直连可达性参考）：rsproxy / USTC / 官方 config 与 sparse index（200）；同一 serde
+  版本的 USTC / 阿里云 download、NJU canonical、官方 download / canonical（206）；
 - pypi：simple 的 repo / USTC / NJU / pypi.org（200）；同一真实包的 repo / NJU /
   `files.pythonhosted.org`（206）、USTC packages（已知 403）；
 - mirror.sjtu 输入：`mirror /pypi-packages`（302→ftp）、`ftp /pypi-packages`（301→s3）、
