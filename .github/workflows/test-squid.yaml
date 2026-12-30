@@ -82,23 +82,24 @@ on:
         required: false
         default: '0'
       gitcode:
-        description: '1=启用 gitcode.com → 缓存后端的 insteadOf 重写与缓存命中验证（需目标 runner 已注入；必须容器层）'
+        description: '1=启用 gitcode.com/atomgit.com → 缓存后端的 insteadOf 重写与缓存命中验证（需目标 runner 已注入；必须容器层）'
         required: false
         default: '0'
       gitcode_backend:
-        description: 'gitcode 缓存后端：smart-git-proxy（gy-005，带 /gitcode.com 前缀）/ git-cdn-gitcode（gy-006 #2237）'
+        description: 'gitcode 缓存后端：smart-git-proxy（gy-005，带 /gitcode.com 前缀）/ git-cdn-gitcode（gy-006 #2237）/ git-cdn-gitcode-atomgit（同 git-cdn-gitcode 后端，验证 atomgit.com 仓库）'
         required: false
         type: choice
         options:
           - smart-git-proxy
           - git-cdn-gitcode
+          - git-cdn-gitcode-atomgit
         default: smart-git-proxy
       gitcode_direct:
         description: '1=跳过 insteadOf 断言，直连缓存后端（用于目标 runner 未注入重写时验证后端服务本身）'
         required: false
         default: '0'
       gitcode_lfs_repo:
-        description: 'LFS 验证用的 gitcode 仓库 URL（空=用 GITCODE_REPO，无 filter=lfs 则 SKIP）'
+        description: 'LFS 验证用的 gitcode/atomgit 仓库 URL（空=用 GITCODE_REPO，无 filter=lfs 则 SKIP）'
         required: false
         default: ''
       container_image:
@@ -543,7 +544,8 @@ jobs:
           GITCODE_DIRECT: ${{ inputs.gitcode_direct }}
           # 两种后端只差基址：smart-git-proxy 带 /gitcode.com 前缀段，
           # git-cdn-gitcode（#2237）以仓库路径挂在根上；脚本从展开结果反推。
-          GITCODE_PROXY: ${{ inputs.gitcode_backend == 'git-cdn-gitcode' && 'http://git-cdn-service.git-cdn-gitcode.svc.cluster.local:8000' || 'http://smart-git-proxy-service.smart-git-proxy.svc.cluster.local:8080' }}
+          GITCODE_PROXY: ${{ (inputs.gitcode_backend == 'git-cdn-gitcode' || inputs.gitcode_backend == 'git-cdn-gitcode-atomgit') && 'http://git-cdn-service.git-cdn-gitcode.svc.cluster.local:8000' || 'http://smart-git-proxy-service.smart-git-proxy.svc.cluster.local:8080' }}
+          GITCODE_REPO: ${{ inputs.gitcode_backend == 'git-cdn-gitcode-atomgit' && 'https://atomgit.com/cann/catlass.git' || '' }}
           GITCODE_LFS_REPO: ${{ inputs.gitcode_lfs_repo }}
         run: bash test-squid/run-suite.sh --mode gitcode --container
 
