@@ -15,7 +15,7 @@
 
 - enabled 基线：opensourceways/ascend-ci-deployment PR #3654 分支 feat/remove-rust-fallback 当前 head `9892d9de1`（含 #3657 非白名单 3xx `/__passthrough` 修复与 `internal;`/空 Location 502 兜底；前序 `1387fce60`、`0d495e8e8`）；默认 2 input（download.pytorch.org、mirror.sjtu.edu.cn）+ hk 第 3 input mirrors.huaweicloud.com pypi；rust/crates 已移出 fallback。
 - disabled/回滚：origin/main `2e7d90b86`（#3656 全关）由 `fallback=false` 16 个变体覆盖（无 ACL/peer/nginx/sidecar；helper 按 idx/wheel 恢复 PyTorch 规则）。
-- PR #3654 合并后：从 main 重新 extract 刷新 facts，并更新 facts/SOURCE.md 的 source_ref/source_commit。
+- **PR #3654 已合并入 main**（2026-12-30，`9892d9de1`；当前 deployment main `b4f26f60` 与 9892d9de1 在 fallback 相关文件 diff 为空，check_drift 对 main 通过）。facts 仍记录 9892d9de1；仅当 main 的 fallback 语义变化时才重新 extract 并更新 SOURCE/declared。
 
 ## 文件
 
@@ -106,5 +106,5 @@ check.py 内置 13 个变异（改坏 facts 副本）：删 tier、删 503 码�
 
 - 不是 nginx/squid 实现的形式化证明；模型是有限抽象（URL 类、样例状态、body 模板、80 开关、全部 2^n tier 掩码、白名单/外链目标表）。PCRE vs Python re、header 继承、内部重定向上限、压缩/mid-body 超时需 harness/W12/生产日志佐证。
 - 不验证真实上游内容漂移（如 2026-12-30 观测到的 DPO 依赖页 files.pythonhosted 外链）、真实字节 hash、mirror 同步、TLS/CA、squid 缓存 HIT/TTL、sidecar 启动/DEAD、并发、滚动发布。
-- facts 来自私有仓本地渲染；CI 无法校验 deployment HEAD，改配置必须按 skill 刷新。PR #3654 合并后需从 main 重新提取。
+- facts 来自私有仓本地渲染；CI 无法校验 deployment HEAD，改配置必须按 skill 刷新。#3654 已合并（9892d9de1，main b4f26f60 与之一致）；后续 main 语义变化时再重新提取。
 - W12 仅手动触发；网络问题 WARN/SKIP，hash/外链/#sha256 违规判红。local harness 未随本 PR 交付完整实现。

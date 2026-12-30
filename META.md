@@ -265,7 +265,7 @@ squid 不是黑盒。每个 case 必须声明自己打哪个功能面：
   会红，属预期。
 
 - **R25 fallback 模型 + 运行时双层验证**（2026-12-30，源自 issue #3655 / PR #3654）：`squid.fallbackProxy` 变更必须同时有 M1 离线模型（从 ascend-ci-deployment 渲染派生 facts + 独立 declared 语义契约；80 开关/16 集群、每条链全部 2^n 失败掩码、状态/3xx/链接/companion/缓存/helper、13 项变异）与运行时证据（W8/W10/W11/W12、本地 harness）。模型是有限抽象的条件性检查，不替代真实 nginx/squid/上游/字节 hash；已知缺口必须登记 `declared/expectations.json` 的 `residual_allowlist`（reason/tracking）并显式报告，`--strict-residuals` 可选收紧。
-- **R26 模型事实 provenance / 不得手改**：`test-squid/fallback-model/facts/snapshot.json` 仅由 `extract.py` 生成；`check_drift.py` 只比较规范化 semantic_hash + provenance 源文件 sha256；非语义改动（注释/镜像 tag/无关 values）只刷新 provenance，不造成语义 facts churn；PR #3654 合并后必须从 main 重新提取。strict 未知 nginx/squid 指令/ACL/tier/变量必须报错并给出扩展指引，不得静默忽略。
+- **R26 模型事实 provenance / 不得手改**：`test-squid/fallback-model/facts/snapshot.json` 仅由 `extract.py` 生成；`check_drift.py` 只比较规范化 semantic_hash + provenance 源文件 sha256；非语义改动（注释/镜像 tag/无关 values）只刷新 provenance，不造成语义 facts churn；PR #3654 已合并入 main（9892d9de1；main 语义变化时再从 main 重新提取）。strict 未知 nginx/squid 指令/ACL/tier/变量必须报错并给出扩展指引，不得静默忽略。
 
 ## 六、与两份前作的关系
 

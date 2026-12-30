@@ -5,7 +5,7 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 
 # Squid fallback 模型：提取、验证与漂移处理
 
-配套：父仓 squid-fallback-onboarding（设计/接入/发布/回滚）、squid-test（套件触发）、ADR 0090（ascend-ci-deployment/docs/adr/0090-squid镜像源回退代理.md）、事故 issue https://github.com/opensourceways/ascend-ci-deployment/issues/3655 、PR #3654 https://github.com/opensourceways/ascend-ci-deployment/pull/3654 、#3657 修复（当前基线 head 9892d9de1）。
+配套：父仓 squid-fallback-onboarding（设计/接入/发布/回滚）、squid-test（套件触发）、ADR 0090（ascend-ci-deployment/docs/adr/0090-squid镜像源回退代理.md）、事故 issue https://github.com/opensourceways/ascend-ci-deployment/issues/3655 、PR #3654 https://github.com/opensourceways/ascend-ci-deployment/pull/3654 （已合并，9892d9de1 进 main；当前基线 head 9892d9de1）、#3657 修复。
 本 skill 位于 squid-gha-integration-test 仓库；模型入口 test-squid/fallback-model/（M1=离线模型校验，W12=手动运行时 hash/消费者 oracle）。
 
 ## 1. 何时用 / 不适用
@@ -24,7 +24,7 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 
 - 单一来源：extract.py（本地 helm 渲染 ascend-ci-deployment -> 规范化 semantic facts）。facts/snapshot.json 禁止手改；check_drift.py 只比较 semantic_hash + provenance 源文件 sha256。
 - enabled 基线：PR #3654 分支 feat/remove-rust-fallback head 9892d9de1（含 #3657 + follow-up：/__passthrough internal、空 Location 502、$saved_uri 无条件初始化）；disabled/回滚基线 origin/main 2e7d90b86（#3656）由 fallback=false 16 变体覆盖。详见 test-squid/fallback-model/facts/SOURCE.md。
-- PR #3654 合并后：从 main 重新 extract，更新 source_ref/source_commit 与 SOURCE/README；语义有变则按 §4 更新 declared。
+- #3654 已合并入 main（9892d9de1；main b4f26f60 的 fallback 相关文件与之一致，check_drift 通过）：facts 保留 9892d9de1；仅当 main 的 fallback 语义变化时重新 extract 并更新 SOURCE/README，语义有变则按 §4 更新 declared。
 - 脱敏：facts 只放派生事实（ACL/链/码集/白名单/sub_filter/缓存/helper 决策/集群矩阵），不含 raw squid.conf/nginx.conf、注释、镜像 tag、无关 values、Secret；git-cdn/gh-proxy 目标为占位符。不要把私有仓 raw 配置或凭据贴进公开 repo/PR。
 - declared/expectations.json 是独立人工语义契约（链/码集/白名单/允许前缀/companion/缓存分类/集群矩阵/residual allowlist），不是配置副本；facts 与 declared 互相校验；禁止把 checker 失败自动同步成 declared。
 
@@ -89,7 +89,7 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 
 ## 8. 验收 checklist
 
-- [ ] facts 由 extract.py 生成；SOURCE/README 记录 source_ref/source_commit（PR #3654 合并后已从 main 重提）；
+- [ ] facts 由 extract.py 生成；SOURCE/README 记录 source_ref/source_commit（#3654 已合并入 main 9892d9de1；main 语义变化时已重提）；
 - [ ] --semantic-diff 已 review；无手改 facts/snapshot.json；declared 已同步语义契约；
 - [ ] check.py 通过：hard_failures=0；residuals 全在 allowlist（当前 7 条）；mutations 13/13 检出；覆盖率/矩阵计数见 report；
 - [ ] strict 扩展：无静默未知项；新增 parser/simulator 有 fixture/test；
@@ -101,7 +101,7 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 
 - 有限抽象模型检查，不是 nginx/squid 实现或完整 HTTP 空间的形式化证明；正则 PCRE vs Python re、header 继承、内部重定向 10 次、压缩/mid-body 超时需真实 harness/线上证据。
 - 不证明真实上游内容/字节 hash/mirror 同步/TLS/CA/缓存 HIT/TTL/sidecar 启动 DEAD/并发/滚动；W12 仅抽样且手动。
-- facts 快照可能滞后于私有部署仓 HEAD（CI 无法校验）；必须按本 skill 刷新；PR #3654 合并后必须重提。
+- facts 快照可能滞后于私有部署仓 HEAD（CI 无法校验）；必须按本 skill 刷新；#3654 已合并入 main（9892d9de1，当前 main 语义一致），后续 main 语义变化时重提。
 - W12 依赖网络与工具（pip/uv 缺失/限流 WARN/SKIP）；不杀主 tier，不能替代本地故障注入。
 
 ## 10. 与父 skill 分工 / 参考
