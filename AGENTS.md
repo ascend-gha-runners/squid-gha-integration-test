@@ -222,6 +222,13 @@ UA 才进入 git-cdn 缓存/回源逻辑（不跟随 3xx，直接断言 200/无 
 写操作实测前会先校验 `/user` 取 login（token/PRIVATE-TOKEN/bearer/query/private_token 五形态探测），
 GitCode 临时仓名带 run id；结尾/`trap` 删除远端临时分支与 `DELETE /repos/<slug>`，失败仅告警并打印 HTTP 码。
 
+**最新复测（2026-12-30，rebase 后 head fd35021，chart 0.1.48 rev 176）**：PR #59 已 rebase 到
+`origin/main` `5975587`（含 W8 移除 rust/crates fallback）并 force-with-lease 推送；gy-006 升级到
+rebase 后的新 chart（`fallback_git_domains=5`、`server_name github.com=1`、gitSmart 双开关开、
+`gitCdn` 302 关）后，`only=git-smart` run 52718869321 success：`git-smart-paths` pass=13、
+`git-smart-bounds` pass=11、`git-smart-write` SKIP（secret 仍 401）；同 head 旧 chart 0.1.46 上的
+PR 事件 run 52713938274 中 W9 三 phase 全 SKIP（非 gitSmart 集群），升级后已实跑通过。
+
 **当前状态（2026-12-29）**：repository secret `CQ_GITCODE_TOKEN`（updatedAt 2026-11-20）被 GitCode API
 拒绝（token 头 401 `token not found`；PRIVATE-TOKEN/bearer/query/private_token 均 401 `Bad credentials`），
 workflow 的 `git-smart-write` 记 SKIP（run 52537607579 证据；paths pass=13 / bounds pass=11 全绿）。更新

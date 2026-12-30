@@ -419,6 +419,18 @@ gy-006 实测（chart 0.1.48 rev 172）：
   HTTP 403 `no scopes:delete_projects`（本机 token 缺删仓 scope），仓库仍存在（仅默认 main 分支），
   遗留仓 `ccijunk/squid-gitsmart-w9-local-20261229221616` 待有 `delete_projects` 权限的凭据或 Web 删除。
 
+rebase 后复测（2026-12-30，chart 0.1.48 rev 176；domestic 2-input fallback，`fallbackProxy.enabled=true`
++ `gitSmart.github/gitcode=true` + `urlRewrite.gitCdn=false`；run 52718869321，head fd35021）：
+
+- `git-smart-paths` pass=13 fail=0 warn=0：策略探测 github GET=200 + `X-Fallback-Proxy: 1`；三 host
+  upload-pack 均 200 + fallback 头 + 无 Location；三 host `git ls-remote`/浅克隆成功且 trace 命中 fallback；
+  github.token 有效 200 / 无效 401 透传对照通过；runner 全局 gitconfig 无 insteadOf。
+- `git-smart-bounds` pass=11 fail=0 warn=0：9 条 receive-pack/LFS 直连无 fallback 头/无 git-cdn Location；
+  raw 206 / archive 200 非回归。
+- `git-smart-write` SKIP（`CQ_GITCODE_TOKEN` 仍被 401 拒绝，与上一 run 证据一致）。
+- 同 head 的 PR 事件 run 52713938274 启动时 gy-006 仍是 chart 0.1.46 rev 175（无 gitSmart），W9 三 phase
+  全 SKIP（非 gitSmart 集群正常行为）；升级到新 chart 后 `only=git-smart` 首次实测即全绿。
+
 历史记录：预升级（chart 0.1.46 rev 171）run 52529247557 正确识别旧 gitCdn 302 并两 phase SKIP；升级后
 首次 run 52529626402 三 host 均 308 + `X-Fallback-Proxy: 1`（git-cdn `redirect_browsers()` 对不带 git 的
 curl 默认 UA 返回 308），补 `User-Agent: git/2.43.0` 后 run 52530064799 通过。
