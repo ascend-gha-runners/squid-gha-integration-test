@@ -87,7 +87,7 @@ summary job 汇总进 GITHUB_STEP_SUMMARY，artifact 一并上传。
 | T1 | 真实客户端工具链是否零配置跑通 | `run-suite.sh --mode tools` | test-squid / tools、container-tools（T1-c） | 默认 | 各工具 rc=0（缺工具记 SKIP） |
 | T2 | 大载荷（~146MB wheel 等）工具链 | 同 T1，`HEAVY=1` | test-squid / tools | `heavy=1` | 大载荷下载成功且哈希一致 |
 | T3 | dnf/yum 包管理链路（RHEL 系 CA 路径） | `run-suite.sh --mode pkg --container` | test-squid / container-pkg | 默认 | makecache/install 全绿 |
-| T5 | 同 T4，但重放 vllm-ascend 310P 作业的完整安装序列（含 vllm 源码安装与 vllm-ascend 构建） | `run-suite.sh --mode uv-torch-index-full --container` | test-squid / uv-torch-index-full | `only=t5` | 每一步退出码一致；两次 freeze 逐行一致；torch 系列为 +cpu；新配置对 PyTorch 索引只剩生态包查询 |
+| T5 | 重放 vllm-ascend 310P 作业的完整安装序列（含 vllm 源码安装与 vllm-ascend 构建） | `run-suite.sh --mode uv-torch-index-full --container` | test-squid / uv-torch-index-full | `only=t5` | A/B/E 三臂：八步退出码全 0 且一致；B/E 的 freeze 与 A 逐行一致；torch 系列为 +cpu；B 对 PyTorch 索引只剩生态包查询；E 查询全落镜像、官方 0 次 |
 | G1 | git-cdn 是否跟得上上游最新 commit | `repro-gitcdn-latest.sh` | test-gitcdn / gitcdn-latest | `latest=1` 或定时 | 逐仓库 HEAD 可达且未落后 |
 | G2 | gitcode clone 性能（容器层） | `gitcode-clone-bench.sh` | test-gitcode-clone / clone-bench | 默认 | 两次 clone 全绿 + 缓存收益 |
 | G3 | git-cdn 能否为未同步 SHA 回源 | `repro-gitcdn-unsynced-sha.sh` | test-gitcdn / gitcdn-unsynced | 非 schedule 轮次 | 正向取到该 SHA；`not our ref` 判红 |
@@ -492,11 +492,20 @@ RESULTS=/tmp/apt-byhash bash test-squid/repro-apt-byhash.sh mutable
 
 ### uv-torch-index-full 组（重放 vllm-ascend 310P 安装序列，容器层 opt-in）
 
-本组重放 vllm-ascend 310P 作业真实的安装序列，确认换配置后整条链路的每一步都成立。臂同样有 A/B/C 三条，`UV_TORCH_ARMS` 选臂，默认 `ABC`。
-C 与 A 只差一处：`UV_EXTRA_INDEX_URL` 里多一个 `https://pypi.org/simple`
-（A 里 pypi.org 只是 uv 的隐式默认索引），策略、默认索引、无约束都与 A 相同。
-D 与 C 只差一处：`UV_INDEX_STRATEGY` 换成 `unsafe-first-match`（命中即停、必要时
-才跨索引回退）。两条对照臂分别回答「加 pypi.org 有没有用」和「是不是得靠策略」。序列取自 `_selected_tests.yaml`
+本组重放 vllm-ascend 310P 作业真实的安装序列，确认换配置后整条链路的每一步都成立。
+臂有 A/B/E 三条，`UV_TORCH_ARMS` 选臂，默认 `ABE`：
+
+- **A 现行配置**：`UV_EXTRA_INDEX_URL` = huawei + nightly + 官方 PyTorch 索引，
+  `UV_INDEX_STRATEGY=unsafe-best-match`，不设 `UV_TORCH_BACKEND`。
+- **B 新配置**：只加 `UV_TORCH_BACKEND=cpu`（vllm-project/vllm-ascend#25415）。
+- **E 换源**：A 原样，只把官方 PyTorch 索引（`https://download.pytorch.org/whl/cpu/`）
+  换成上海交大镜像（`https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/`）。
+
+历史对照臂 C（A + `https://pypi.org/simple` 进 extras）与 D（C + `unsafe-first-match`）
+已移除：C 的查询数与 A 逐行相同、无独立价值；D 会让 `torchvision`/`torchaudio` 先
+命中 pypi.org 拿到非 `+cpu` 版本并多装 18 个 CUDA/NVIDIA 包，作为对照臂只会导致
+预期失败。`UV_TORCH_ARMS` 若仍传 `ABCDE` 之类的值，脚本过滤后只跑 A/B/E 并在日志
+说明；非法臂名直接报错。序列取自 `_selected_tests.yaml`
 （`npu_type=310p`）与成功作业 146600498076 的日志：
 
 ```
@@ -519,12 +528,12 @@ gh workflow run test-squid.yaml --repo ascend-gha-runners/squid-gha-integration-
 
 | 阶段 | 场景 | 判定 |
 |---|---|---|
-| `uv-torch-index-full-ab` | 克隆 vllm（`VLLM_SHA`，默认事故 run 的 `65ada0c`）与 vllm-ascend（`VLLM_ASCEND_SHA`，默认 `530e913b`），在 CANN 容器里用现行配置（A）、新配置（B）、换源（C：PyTorch 索引换成上海交大镜像）各跑一遍上面的序列，各装进一个独立 venv，跑完即删 venv。每次都经 runner 注入的 squid | ① 每一步在各臂下的退出码一致；② 各臂的 `uv pip freeze` 与 A 逐行一致且非空；③ 各臂的 torch / torchvision / torchaudio 为 `+cpu`；④ 各臂的 venv 能 import torch 且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询只剩 PyTorch 生态包且明显少于 A；⑥ 对照数据：C、D 对 PyTorch 索引的查询数是否少于 A（少于 = ✅；不少于记 ⚠️，不判红）。任一不满足 = **FAIL**；无代理、装不上 uv、克隆失败 = SKIP。某一步在各臂下都失败时只记录（与索引配置无关的环境问题），不单独判红 |
+| `uv-torch-index-full-abe` | 克隆 vllm（`VLLM_SHA`，默认事故 run 的 `65ada0c`）与 vllm-ascend（`VLLM_ASCEND_SHA`，默认 `530e913b`），在 CANN 容器里用现行配置（A）、新配置（B）、换源（E：PyTorch 索引换成上海交大镜像）各跑一遍上面的序列，各装进一个独立 venv，跑完即删 venv。每次都经 runner 注入的 squid | ① 每一步在三臂下的退出码一致；② B、E 的 `uv pip freeze` 与 A 逐行一致且非空；③ B、E 的 torch / torchvision / torchaudio 为 `+cpu`；④ B、E 的 venv 能 import torch 且 `torch.version.cuda` 为空；⑤ B 对 `download.pytorch.org` 包页的查询只剩 PyTorch 生态包且明显少于 A；⑥ E 的 PyTorch 索引查询全部落在镜像、官方 `download.pytorch.org` 0 次。任一不满足 = **FAIL**；无代理、装不上 uv、克隆失败 = SKIP。某一步在各臂下都失败时只记录（与索引配置无关的环境问题），不单独判红 |
 
 与真实作业的偏离（都不改变索引选择）：装进独立 venv 而非系统 Python；不拉
 vllm-ascend 子模块（内核不编译）；走 csrc 缓存命中的分支（成功作业走的也是这一支，
 无 NPU 的 runner 只能走这一支）；uv 命令加 `-v` 以统计查询；`TMPDIR` 指向 work 卷。
-B 在 A 之后安装，wheel 可能已被 squid 缓存，耗时差只留档、不作判据。
+臂顺序每轮随机，后跑的臂可能吃到 squid 热缓存，耗时差只留档、不作判据。
 
 本地冒烟（无代理时直接 SKIP）：
 

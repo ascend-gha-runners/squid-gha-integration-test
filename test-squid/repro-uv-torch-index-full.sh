@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# T5：重放 vllm-ascend 310P 作业的安装序列，两套 uv 索引配置各跑一遍（真实安装）
+# T5：重放 vllm-ascend 310P 作业的安装序列，三套 uv 索引配置（A/B/E）各跑一遍（真实安装）
 #
 # 序列取自 vllm-ascend `.github/workflows/_selected_tests.yaml`（npu_type=310p）
 # 与成功作业 146600498076 的日志（run 47787067715）：
@@ -16,32 +16,31 @@
 # A 现行配置：UV_EXTRA_INDEX_URL 含 PyTorch 索引 + unsafe-best-match
 # B 新配置：  UV_EXTRA_INDEX_URL 不含 PyTorch 索引 + UV_TORCH_BACKEND=cpu
 #            （vllm-project/vllm-ascend#25415）
-# C 加源：    A 原样，只在 UV_EXTRA_INDEX_URL 里多一个 https://pypi.org/simple。
-#            策略（unsafe-best-match）、默认索引（未设=pypi.org）、无约束，
-#            与 A 完全一致。验证「把 pypi.org 显式放进 extras 能不能让 PyTorch
-#            索引少被无意义查询」——A 里 pypi.org 只是 uv 的隐式默认索引
-# D 加源+换策略：与 C 完全相同的 extras，但 UV_INDEX_STRATEGY 换成
-#            unsafe-first-match（命中即停、必要时才跨索引回退）。与 C 只差这一个
-#            变量，用来验证「少查 PyTorch 索引」是不是靠策略而不是靠加源
 # E 换源：    A 原样，只把 UV_EXTRA_INDEX_URL 里的官方 PyTorch 索引
 #            （https://download.pytorch.org/whl/cpu/）换成上海交大镜像
 #            （https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/）。与 A 只差 URL
 #            这一个变量；验证「同一份安装序列换到境内同构镜像」的结果与来源
 #
+# 已移除的对照臂（历史记录）：
+#   C 加源：A 原样，只在 UV_EXTRA_INDEX_URL 里多一个 https://pypi.org/simple。
+#            pypi.org 本来就是 uv 的隐式默认索引，查询数与 A 逐行相同，无独立价值
+#   D 加源+换策略：C 的 extras + UV_INDEX_STRATEGY=unsafe-first-match。
+#            unsafe-first-match 下 torchvision / torchaudio 先命中 pypi.org，拿到
+#            非 +cpu 版本并多装 18 个 CUDA/NVIDIA 包；作为对照臂只会导致预期失败
+#
 # 判定（全部满足才 PASS）：
-#   ① 每一步在 A、B 下的退出码一致
-#   ② A、B 的 `uv pip freeze` 逐行一致，且都非空
-#   ③ B 的 torch / torchvision / torchaudio 都是 +cpu 版本
-#   ④ B 的 venv 能 import torch，且 torch.version.cuda 为空（CPU 构建）
+#   ① 每一步在 A、B、E 下的退出码一致
+#   ② B、E 的 `uv pip freeze` 与 A 逐行一致，且都非空
+#   ③ B、E 的 torch / torchvision / torchaudio 都是 +cpu 版本
+#   ④ B、E 的 venv 能 import torch，且 torch.version.cuda 为空（CPU 构建）
 #   ⑤ B 对 download.pytorch.org 包页的查询（取自各步 `uv pip install -v` 日志）
 #      只剩 PyTorch 生态包，且明显少于 A
-#   ⑥ 对照数据：C、D 对 PyTorch 索引的查询数是否比 A 少（只记录，不判红——
-#      这是配置对比，不是回归门）
-#   ⑦ E 的 PyTorch 索引查询必须 0 次落在官方 download.pytorch.org（全部走镜像）
+#   ⑥ E 的 PyTorch 索引查询必须 0 次落在官方 download.pytorch.org（全部走镜像）
+#   ⓪（脚本内）每臂自己的八步退出码全 0
 #
 # 与真实作业的偏离（都不改变索引选择）：
-#   - 装进独立 venv，不装系统 Python（作业是 UV_SYSTEM_PYTHON=1）——两套配置
-#     要从同一起点各跑一遍，A 跑完即删 venv
+#   - 装进独立 venv，不装系统 Python（作业是 UV_SYSTEM_PYTHON=1）——三套配置
+#     要从同一起点各跑一遍，每臂跑完即删 venv
 #   - 不拉 vllm-ascend 子模块：内核不编译（COMPILE_CUSTOM_KERNELS=0），不需要
 #   - 走 csrc 缓存命中的分支（COMPILE_CUSTOM_KERNELS=0 uv pip install -e .），
 #     成功作业 146600498076 走的也是这一支；无 NPU 的 runner 只能走这一支
@@ -54,6 +53,8 @@
 #   VLLM_SHA           vllm 提交（默认取事故 run 的 65ada0c）
 #   VLLM_ASCEND_SHA    vllm-ascend 提交（默认取事故 run 的 530e913b）
 #   UV_TORCH_FULL_WORK 克隆与 venv 的工作目录（默认 $GITHUB_WORKSPACE/uv-torch-full）
+#   UV_TORCH_ARMS      参与运行的臂，A/B/E 的组合（默认 ABE）；历史值里的 C/D
+#                      会被忽略并说明，非法臂名直接报错
 # 退出码：0=PASS；1=FAIL；2=SKIP（无代理 / 装不上 uv / 克隆失败）
 
 set -u
@@ -73,7 +74,6 @@ SJTU_HOST='mirror\.sjtu\.edu\.cn'
 SJTU_PATH='pytorch-wheels/cpu'
 PT_HOST='download\.pytorch\.org'
 PT_PATH='whl/cpu'
-ARMS="${UV_TORCH_ARMS:-ABCDE}"
 # UV_TORCH_BACKEND 只对 PyTorch 生态包使用 PyTorch 索引，B 允许查询的包以此为准
 PT_FAMILY=" torch torchvision torchaudio torchcodec triton triton-ascend "
 VLLM_SHA="${VLLM_SHA:-65ada0c40e18d1100deee9c3deb351326a309e82}"
@@ -90,6 +90,47 @@ PX="${PX:-${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}}"
     rec verdict SKIP:no-proxy
     exit 2
 }
+
+# ── 臂选择 ──
+# T5 只保留 A（现行）、B（UV_TORCH_BACKEND=cpu）、E（PyTorch 索引换 mirror.sjtu）。
+# 历史值里若仍带 C/D（如仓库变量还是 ABCDE），过滤只保留 A/B/E 并在日志说明；
+# 非法臂名或过滤后无可用臂直接报错，避免静默跑错配置。
+RAW_ARMS="${UV_TORCH_ARMS:-}"
+if [ -z "$RAW_ARMS" ]; then
+    ARMS="ABE"
+    echo "== 臂选择：UV_TORCH_ARMS 未设置，使用默认 ABE"
+else
+    norm_arms="$(printf '%s' "$RAW_ARMS" | tr -d '[:space:],')"
+    ARMS=""; ignored_cd=""; invalid_arms=""
+    for c in $(printf '%s' "$norm_arms" | grep -o .); do
+        case "$c" in
+            A|B|E)
+                case "$ARMS" in *"$c"*) ;; *) ARMS="$ARMS$c" ;; esac ;;
+            C|D)
+                case "$ignored_cd" in *"$c"*) ;; *) ignored_cd="$ignored_cd$c" ;; esac ;;
+            *)
+                case "$invalid_arms" in *"$c"*) ;; *) invalid_arms="$invalid_arms$c" ;; esac ;;
+        esac
+    done
+    if [ -n "$ignored_cd" ]; then
+        echo "⚠️ UV_TORCH_ARMS=$RAW_ARMS 含已移除的对照臂 $ignored_cd，忽略（T5 只保留 A/B/E）"
+    fi
+    if [ -n "$invalid_arms" ]; then
+        echo "❌ UV_TORCH_ARMS=$RAW_ARMS 含非法臂名：$invalid_arms（只允许 A/B/E；C/D 已移除）"
+        rec arms_raw "$RAW_ARMS"
+        rec verdict FAIL:invalid-arms
+        exit 1
+    fi
+    if [ -z "$ARMS" ]; then
+        echo "❌ UV_TORCH_ARMS=$RAW_ARMS 过滤后没有可用臂（只允许 A/B/E；C/D 已移除）"
+        rec arms_raw "$RAW_ARMS"
+        rec verdict FAIL:no-arms
+        exit 1
+    fi
+    echo "== 臂选择：UV_TORCH_ARMS=$RAW_ARMS → 运行 $ARMS"
+fi
+rec arms_raw "${RAW_ARMS:-<unset>}"
+rec arms "$ARMS"
 
 WORK="${UV_TORCH_FULL_WORK:-${GITHUB_WORKSPACE:-/tmp}/uv-torch-full}"
 rm -rf "$WORK"
@@ -112,7 +153,7 @@ command -v uv >/dev/null 2>&1 || {
 }
 rec uv_version "$(uv --version 2>&1)"
 
-# ── 环境准备（两套配置共用，与索引无关）──
+# ── 环境准备（三套配置共用，与索引无关）──
 echo "== 环境准备：apt 依赖（失败不阻断，与索引无关）"
 apt-get update -y >"$RESULTS/apt-update.log" 2>&1 || echo "⚠️ apt-get update 失败（继续）"
 apt-get install -y python3-pip git vim wget net-tools gcc g++ cmake libnuma-dev curl gnupg2 zstd \
@@ -158,7 +199,7 @@ fails=0
 pass_line() { echo "✅ $*"; }
 fail_line() { echo "❌ $*"; fails=$((fails + 1)); }
 
-# run_config <A|B>：独立 venv 里跑完整序列，冻结清单后删除 venv
+# run_config <A|B|E>：独立 venv 里跑完整序列，冻结清单后删除 venv
 run_config() {
     local name="$1" venv="$WORK/$1.venv" extra tb start end defidx strategy constraint
     # 每臂一份干净的源码副本：臂之间不继承 build/ .egg-info 等半成品，
@@ -171,13 +212,9 @@ run_config() {
     case "$name" in
         A) extra="$HW_PYPI $HW_NIGHTLY $PT_CPU";  tb=0; defidx=""; strategy=unsafe-best-match; constraint="" ;;
         B) extra="$HW_PYPI $HW_NIGHTLY";          tb=1; defidx=""; strategy=unsafe-best-match; constraint="" ;;
-        C) extra="https://pypi.org/simple $HW_PYPI $HW_NIGHTLY $PT_CPU"; tb=0; defidx="" \
-           strategy=unsafe-best-match constraint="" ;;
-        D) extra="https://pypi.org/simple $HW_PYPI $HW_NIGHTLY $PT_CPU"; tb=0; defidx="" \
-           strategy=unsafe-first-match constraint="" ;;
         E) extra="$HW_PYPI $HW_NIGHTLY $PT_SJTU"; tb=0; defidx="" \
            strategy=unsafe-best-match constraint="" ;;
-        *) echo "❌ 未知臂 $name"; return 1 ;;
+        *) echo "❌ 未知臂 $name（只支持 A/B/E）"; return 1 ;;
     esac
     eopts=( -u UV_TORCH_BACKEND -u UV_FIND_LINKS -u UV_INDEX )
     [ -n "$defidx" ] && evars+=( "UV_DEFAULT_INDEX=$defidx" ) || eopts+=( -u UV_DEFAULT_INDEX )
@@ -188,9 +225,8 @@ run_config() {
     case "$name" in
         A) echo "== A：现行配置（PyTorch 索引 = 官方 download.pytorch.org）" ;;
         B) echo "== B：新配置（索引移出 UV_EXTRA_INDEX_URL，UV_TORCH_BACKEND=cpu）" ;;
-        C) echo "== C：A + pypi.org 进 UV_EXTRA_INDEX_URL（unsafe-best-match）" ;;
-        D) echo "== D：同 C，但 UV_INDEX_STRATEGY=unsafe-first-match" ;;
         E) echo "== E：A 的 PyTorch 索引换成上海交大镜像" ;;
+        *) echo "❌ 未知臂 $name（只支持 A/B/E）"; return 1 ;;
     esac
     uv venv -q --seed --python "$PY" "$venv" >"$RESULTS/$name.venv.log" 2>&1 \
         || { echo "❌ $name venv 创建失败（$(tail -1 "$RESULTS/$name.venv.log")）"; rec "${name}_venv_rc" 1; return 1; }
@@ -349,46 +385,38 @@ for arm in $ARMS_RUN; do
     fi
 done
 
-# ⑤ B 在官方索引上只查 PyTorch 生态包
-n_a=$(wc -l < "$RESULTS/A.pytorch-lookups")
-n_b=$(wc -l < "$RESULTS/B.pytorch-lookups")
-rec pytorch_lookups_b_pkgs "$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
-if [ "$n_a" -le "$n_b" ] || [ "$n_a" -lt 5 ]; then
-    echo "⚠️ ⑤ 不判定：A 只查到 $n_a 个包、B 查到 $n_b 个——日志形态可能变了，统计不可用"
-else
-    outside="$(while read -r p; do case "$PT_FAMILY" in *" $p "*) ;; *) printf '%s ' "$p" ;; esac; done < "$RESULTS/B.pytorch-lookups")"
-    if [ -n "$outside" ]; then
-        fail_line "⑤ B 仍在 PyTorch 索引上查了非生态包：$outside"
+# ⑤ B 在官方索引上只查 PyTorch 生态包（A、B 都在本轮臂里才判定）
+n_a=0; n_b=0
+if printf '%s' "$ARMS" | grep -q A && printf '%s' "$ARMS" | grep -q B; then
+    n_a=$(wc -l < "$RESULTS/A.pytorch-lookups" 2>/dev/null || echo 0)
+    n_b=$(wc -l < "$RESULTS/B.pytorch-lookups" 2>/dev/null || echo 0)
+    rec pytorch_lookups_b_pkgs "$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups" 2>/dev/null)"
+    if [ "$n_a" -le "$n_b" ] || [ "$n_a" -lt 5 ]; then
+        echo "⚠️ ⑤ 不判定：A 只查到 $n_a 个包、B 查到 $n_b 个——日志形态可能变了，统计不可用"
     else
-        pass_line "⑤ B 对 PyTorch 索引只查了 PyTorch 生态包：$n_b 个（A：$n_a 个）"
+        outside="$(while read -r p; do case "$PT_FAMILY" in *" $p "*) ;; *) printf '%s ' "$p" ;; esac; done < "$RESULTS/B.pytorch-lookups")"
+        if [ -n "$outside" ]; then
+            fail_line "⑤ B 仍在 PyTorch 索引上查了非生态包：$outside"
+        else
+            pass_line "⑤ B 对 PyTorch 索引只查了 PyTorch 生态包：$n_b 个（A：$n_a 个）"
+        fi
     fi
+else
+    echo "⚠️ ⑤ 不判定：本轮未同时选择 A、B（实际臂：$ARMS）"
 fi
 
-# ⑥ 对照：C、D 的 PyTorch 索引查询数 vs A（配置对比，不判红）
-for arm in C D; do
-    printf '%s' "$ARMS" | grep -q "$arm" || continue
-    n_x=$(wc -l < "$RESULTS/$arm.pytorch-lookups" 2>/dev/null || echo 0)
-    rec "pytorch_lookups_$arm" "$n_x"
-    rec "pytorch_lookups_${arm}_pkgs" "$(tr '\n' ' ' < "$RESULTS/$arm.pytorch-lookups" 2>/dev/null)"
-    if [ "$n_x" -lt "$n_a" ]; then
-        pass_line "⑥ $arm 对 PyTorch 索引只查了 $n_x 个包页（A：$n_a 个）"
-    else
-        echo "⚠️ ⑥ $arm 对 PyTorch 索引查了 $n_x 个包页（A：$n_a 个）——没有减少"
-    fi
-done
-
-# ⑦ E 的 PyTorch 索引查询必须全部落在镜像，官方 0 次
+# ⑥ E 的 PyTorch 索引查询必须全部落在镜像，官方 0 次
 if printf '%s' "$ARMS" | grep -q E; then
     n_e_off=$(wc -l < "$RESULTS/E.official-lookups" 2>/dev/null || echo 0)
     n_e_mir=$(wc -l < "$RESULTS/E.mirror-lookups" 2>/dev/null || echo 0)
     rec official_lookups_e "$n_e_off"
     rec mirror_lookups_e "$n_e_mir"
     if [ "$n_e_mir" -lt 1 ]; then
-        fail_line "⑦ E 在镜像上 0 次查询——换源没生效"
+        fail_line "⑥ E 在镜像上 0 次查询——换源没生效"
     elif [ "$n_e_off" -ne 0 ]; then
-        fail_line "⑦ E 仍有 $n_e_off 个包页查了官方索引（静默回落）：$(tr '\n' ' ' < "$RESULTS/E.official-lookups")"
+        fail_line "⑥ E 仍有 $n_e_off 个包页查了官方索引（静默回落）：$(tr '\n' ' ' < "$RESULTS/E.official-lookups")"
     else
-        pass_line "⑦ E 全部 $n_e_mir 个包页查询落在镜像，官方索引 0 次"
+        pass_line "⑥ E 全部 $n_e_mir 个包页查询落在镜像，官方索引 0 次"
     fi
 fi
 
@@ -396,12 +424,10 @@ echo "== 证据（$RESULTS）"
 for arm in $ARMS_RUN; do
     echo "-- $arm 的 torch 系列：$(grep -iE '^(torch|torchvision|torchaudio)==' "$RESULTS/$arm.freeze" 2>/dev/null | tr '\n' ' ')"
 done
-echo "A 查询的 PyTorch 索引包页（$n_a）：$(tr '\n' ' ' < "$RESULTS/A.pytorch-lookups")"
-echo "B 查询的 PyTorch 索引包页（$n_b）：$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
-for arm in C D; do
-    [ -f "$RESULTS/$arm.pytorch-lookups" ] && \
-        echo "$arm 查询的 PyTorch 索引包页（$(wc -l < "$RESULTS/$arm.pytorch-lookups")）：$(tr '\n' ' ' < "$RESULTS/$arm.pytorch-lookups")"
-done
+[ -f "$RESULTS/A.pytorch-lookups" ] && \
+    echo "A 查询的 PyTorch 索引包页（$(wc -l < "$RESULTS/A.pytorch-lookups")）：$(tr '\n' ' ' < "$RESULTS/A.pytorch-lookups")"
+[ -f "$RESULTS/B.pytorch-lookups" ] && \
+    echo "B 查询的 PyTorch 索引包页（$(wc -l < "$RESULTS/B.pytorch-lookups")）：$(tr '\n' ' ' < "$RESULTS/B.pytorch-lookups")"
 [ -f "$RESULTS/E.mirror-lookups" ] && \
     echo "E 查询的镜像包页（$(wc -l < "$RESULTS/E.mirror-lookups")），官方索引 $(wc -l < "$RESULTS/E.official-lookups") 次"
 

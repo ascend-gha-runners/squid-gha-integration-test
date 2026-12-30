@@ -775,14 +775,15 @@ jobs:
           path: /tmp/test-squid-results/
           if-no-files-found: warn
   uv-torch-index-full:
-    name: uv 安装序列重放 A/B（vllm-ascend 310P 安装步骤，T5）
+    name: uv 安装序列重放 A/B/E（vllm-ascend 310P 安装步骤，T5）
     # 重放 vllm-ascend 310P 作业的安装序列（_selected_tests.yaml，npu_type=310p）：
     # vllm 源码安装 → pip uninstall triton → uc-manager → requirements-dev.txt →
     # mooncake → triton-ascend → vllm-ascend 构建（不编译内核）→ 卸载 triton。
-    # 现行配置（PyTorch 索引在 UV_EXTRA_INDEX_URL 里）与新配置（UV_TORCH_BACKEND=cpu，
-    # vllm-project/vllm-ascend#25415）各跑一遍，断言每一步退出码一致、装到的包逐行
-    # 一致、torch 系列为 +cpu、新配置对 PyTorch 索引的查询只剩 PyTorch 生态包。
-    # opt-in：only 含 t5 或 uv-torch-index-full 才跑（两遍完整安装，40 分钟级）。
+    # 三臂对照：A 现行配置（PyTorch 索引在 UV_EXTRA_INDEX_URL 里）、B 只加
+    # UV_TORCH_BACKEND=cpu（vllm-project/vllm-ascend#25415）、E 把官方 PyTorch 索引
+    # 换成上海交大镜像。断言每一步退出码一致、装到的包逐行一致、torch 系列为
+    # +cpu、B 对 PyTorch 索引的查询只剩 PyTorch 生态包、E 查询全落镜像且官方 0 次。
+    # opt-in：only 含 t5 或 uv-torch-index-full 才跑（三臂完整安装，40 分钟级）。
     # 容器层作业必须串行（issue #2 挂死竞态），挂在容器链末尾；always() 保证
     # 只选本用例、上游 needs 被 skip 时也照常执行。
     needs: [container-pkg]
@@ -796,7 +797,8 @@ jobs:
 
       - name: 运行 uv 安装序列重放（容器层）
         env:
-          # 臂选择走仓库变量（workflow_dispatch 的 input 上限是 25，已满；空=脚本默认 ABCDE）
+          # 臂选择走仓库变量（workflow_dispatch 的 input 上限是 25，已满；空=脚本默认 ABE；
+          # 历史值里含 C/D 时脚本过滤掉并说明）
           UV_TORCH_ARMS: ${{ vars.UV_TORCH_ARMS }}
         run: bash test-squid/run-suite.sh --mode uv-torch-index-full --container
 

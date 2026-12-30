@@ -19,8 +19,8 @@
 #                      2026-11-04 gy-006 checkout 事故；独立脚本 repro-gitcdn-unsynced-sha.sh）
 #       apt-byhash  —— apt by-hash 索引长缓存（内容寻址不可变对象，deny 内用
 #                      !by_hash 排除例外；chart 0.1.31 / PR #2746，META R24）
-#       #                      UV_EXTRA_INDEX_URL、改用 UV_TORCH_BACKEND=cpu 后，真实安装
-#       uv-torch-index-full —— 重放 vllm-ascend 310P 作业的完整安装序列，两套配置
+#       uv-torch-index-full —— 重放 vllm-ascend 310P 作业的完整安装序列，三套配置
+#                      A（现行）/ B（UV_TORCH_BACKEND=cpu）/ E（PyTorch 索引换交大镜像）
 #                      各跑一遍（T5，repro-uv-torch-index-full.sh；容器层）
 #
 # 用法：
@@ -2202,13 +2202,14 @@ elif [ "$MODE" = "apt-byhash" ]; then
     run_timed apt-byhash-mutable  "$LAYER" env RESULTS="$RESULTS_DIR/apt-byhash" bash "$SCRIPT_DIR/repro-apt-byhash.sh" mutable
 elif [ "$MODE" = "uv-torch-index-full" ]; then
     # T5：重放 vllm-ascend 310P 作业的安装序列（vllm 源码安装 → requirements-dev
-    # → mooncake → triton-ascend → vllm-ascend 构建 → 卸载 triton），现行配置与
-    # UV_TORCH_BACKEND=cpu 各跑一遍，比较装到的包与对 PyTorch 索引的查询
-    # （test-squid/repro-uv-torch-index-full.sh；容器层，无 NPU）
+    # → mooncake → triton-ascend → vllm-ascend 构建 → 卸载 triton），A（现行）、
+    # B（UV_TORCH_BACKEND=cpu）、E（PyTorch 索引换 mirror.sjtu）各跑一遍，比较
+    # 装到的包与对 PyTorch 索引的查询（test-squid/repro-uv-torch-index-full.sh；
+    # 容器层，无 NPU）
     run_timed env-snapshot            "$LAYER" env-snapshot
     run_timed meta-trace              "$LAYER" meta-trace
     [ "$LAYER" = "container" ] && run_timed ca-trust "$LAYER" ca-trust
-    run_timed uv-torch-index-full-ab  "$LAYER" env RESULTS="$RESULTS_DIR/uv-torch-index-full" bash "$SCRIPT_DIR/repro-uv-torch-index-full.sh"
+    run_timed uv-torch-index-full-abe "$LAYER" env RESULTS="$RESULTS_DIR/uv-torch-index-full" bash "$SCRIPT_DIR/repro-uv-torch-index-full.sh"
 elif [ "$MODE" = "gitcdn-unsynced" ]; then
     # gy-006 专属：runner gitconfig 的 insteadOf 把 github.com 改写到集群内 git-cdn
     # （.svc.cluster.local 在 NO_PROXY 内，流量不经 squid）。缺陷：客户端带 Basic
