@@ -31,7 +31,7 @@ class InvariantTest(unittest.TestCase):
         self.assertIn("R-T1-OUTSIDE-3XX-PASSTHROUGH", self.res["observed_residual_ids"])
         self.assertIn("R-C1-FILES-PYTHONHOSTED-EXTERNAL", self.res["observed_residual_ids"])
         self.assertIn("R-C2-METADATA-DPO-ONLY", self.res["observed_residual_ids"])
-        self.assertIn("R-N1-INTERNAL-PASSTHROUGH-ENDPOINT", self.res["observed_residual_ids"])
+        self.assertNotIn("R-N1-INTERNAL-PASSTHROUGH-ENDPOINT", self.res["observed_residual_ids"])
 
     def test_switch_and_cluster_matrix(self):
         c = self.res["counts"]
@@ -114,14 +114,27 @@ class InvariantTest(unittest.TestCase):
         self.assertEqual(hd[corpus.CLASS_BY_ID["github_clone_info"][0]]["a"], "302")
         self.assertEqual(hd[corpus.CLASS_BY_ID["pypi_simple"][0]]["a"], "OK")
 
-    def test_passthrough_endpoint_residual(self):
+    def test_internal_passthrough_endpoint_is_not_exposed(self):
         v = next(v for v in FACTS["variants"] if v["switches"] == {
             "fallback": True, "profile": "domestic", "hw": False, "mirror": True,
             "gitCdn": True, "pytorchIndex": True, "pytorchWheel": False,
         })
         r = simulate(FACTS, v, "dpo_passthrough_endpoint")
-        self.assertEqual(r["location"], "/__passthrough")
-        self.assertEqual(r["final_status"], "302")
+        # internal location is skipped for external requests -> falls to location / pass-through
+        self.assertEqual(r["location"], "/")
+        self.assertTrue(r["peer_selected"])
+        self.assertEqual(r["final_status"], "200")
+
+    def test_empty_location_guard_502(self):
+        v = next(v for v in FACTS["variants"] if v["switches"] == {
+            "fallback": True, "profile": "domestic", "hw": False, "mirror": True,
+            "gitCdn": True, "pytorchIndex": True, "pytorchWheel": False,
+        })
+        sc = Scenario(per_host={"mirror.sjtu.edu.cn": Outcome(status="302", location=None)})
+        r = simulate(FACTS, v, "dpo_index", scenario=sc)
+        self.assertEqual([a["host"] for a in r["attempts"]], ["mirror.sjtu.edu.cn"])
+        self.assertEqual(r["final_status"], "502")
+        self.assertIsNone(r["client_location"])
 
 
 if __name__ == "__main__":

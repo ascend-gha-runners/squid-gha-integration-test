@@ -13,7 +13,7 @@
 
 ## 基线（详见 facts/SOURCE.md）
 
-- enabled 基线：opensourceways/ascend-ci-deployment PR #3654 分支 feat/remove-rust-fallback 当前 head `1387fce60`（含 #3657 非白名单 3xx /__passthrough 修复）；默认 2 input（download.pytorch.org、mirror.sjtu.edu.cn）+ hk 第 3 input mirrors.huaweicloud.com pypi；rust/crates 已移出 fallback。
+- enabled 基线：opensourceways/ascend-ci-deployment PR #3654 分支 feat/remove-rust-fallback 当前 head `9892d9de1`（含 #3657 非白名单 3xx `/__passthrough` 修复与 `internal;`/空 Location 502 兜底；前序 `1387fce60`、`0d495e8e8`）；默认 2 input（download.pytorch.org、mirror.sjtu.edu.cn）+ hk 第 3 input mirrors.huaweicloud.com pypi；rust/crates 已移出 fallback。
 - disabled/回滚：origin/main `2e7d90b86`（#3656 全关）由 `fallback=false` 16 个变体覆盖（无 ACL/peer/nginx/sidecar；helper 按 idx/wheel 恢复 PyTorch 规则）。
 - PR #3654 合并后：从 main 重新 extract 刷新 facts，并更新 facts/SOURCE.md 的 source_ref/source_commit。
 
@@ -68,13 +68,13 @@
 |---|---|
 | I-R1 | 路由/互斥：GET/HEAD 进 fallback peer；POST/CONNECT 不进；fallback 输入不被 helper 改写；helper rewrite 目标不进 fallback ACL |
 | I-R2 | ACL 最小性：仅声明输入域/路径；无 CDN/镜像域；第三 input 受开关控制；fallback=false 无 ACL/peer/nginx |
-| I-N1 | nginx 分派：server/location 全覆盖、不落默认 server；location / 边界显式登记；/__passthrough 内部端点为 302 |
+| I-N1 | nginx 分派：server/location 全覆盖、不落默认 server；location / 边界显式登记；/__passthrough 为 internal 精确块（外部请求落 location / 透传，不暴露内部块） |
 | I-S1 | 80 开关组合（64 on + 16 off）、16 集群矩阵、fixture 对齐、第三 input 与 server 存在性 |
 | I-F1 | 链顺序 = declared（domestic 镜像优先、hk official-first、mirror 输入同 domestic、hw 链） |
 | I-F2 | 每条链全部 2^n 失败/成功掩码：第一成功 tier、尝试前缀、不越级、全失败 |
 | I-F3 | 码集精确：mirror 400-599 排 418/499；PyTorch 502/503/504；3xx 不在回退码集；error_page 只允许三种码集 |
 | I-F4 | 终态/不误回退：PyTorch 404/403 透传；418/499 不回退；末级失败原样；不重试成功 tier |
-| I-T1 | 3xx：白名单内内部跟随、不透传；白名单外不内部跟随（residual）；terminal 3xx residual |
+| I-T1 | 3xx：白名单内内部跟随、不透传；白名单外不内部跟随（residual）；terminal 3xx residual；follow 空 Location 经 /__passthrough 守卫返回 502（不再 302 空 Location） |
 | I-T2 | 白名单内自循环 10 次内部重定向 -> 500（residual） |
 | I-T3 | cache key：fallback=原始 URL（含 query）；helper 改写=目标 URL；HIT 跳过 sidecar |
 | I-C1 | sub_filter：仅声明前缀/目标 host；保留 #sha256/query/root-relative；HTML 才生效、compressed 不改写；HTML location 清空 Accept-Encoding；链接 host 闭包（files.pythonhosted residual） |
@@ -83,7 +83,7 @@
 | I-K1 | 缓存分类：refresh_pattern 首匹配/flag、cache deny、immutable_file/pip_metadata、deny 优先级、rust manifest 镜像/直连键 |
 | I-V1 | 可安装性模型：每个 tier 作为第一成功时 index 链接闭包 + object/metadata 字节不被改写（真实 hash 由 W12/harness 验证） |
 
-当前 8 条 residual：R-T1-OUTSIDE-3XX-PASSTHROUGH、R-T1-TERMINAL-3XX-PASSTHROUGH、R-T2-FOLLOW-NO-HOP-LIMIT、R-C1-FILES-PYTHONHOSTED-EXTERNAL、R-C1-MIRROR-INPUT-CANONICAL-DRIFT、R-C2-METADATA-DPO-ONLY、R-N1-ACL-NGINX-CASE-BOUNDARY、R-N1-INTERNAL-PASSTHROUGH-ENDPOINT；含义/reason/tracking 见 declared 与 check 报告。
+当前 7 条 residual：R-T1-OUTSIDE-3XX-PASSTHROUGH、R-T1-TERMINAL-3XX-PASSTHROUGH、R-T2-FOLLOW-NO-HOP-LIMIT、R-C1-FILES-PYTHONHOSTED-EXTERNAL、R-C1-MIRROR-INPUT-CANONICAL-DRIFT、R-C2-METADATA-DPO-ONLY、R-N1-ACL-NGINX-CASE-BOUNDARY（`R-N1-INTERNAL-PASSTHROUGH-ENDPOINT` 已随 #3657 follow-up 的 `internal;` + 空 Location 502 修复移除）；含义/reason/tracking 见 declared 与 check 报告。
 
 ## 变异测试
 

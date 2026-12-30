@@ -93,8 +93,6 @@ def _expected_chain(declared, v, cid):
 
 
 def _expected_peer(declared, v, cid):
-    if cid in declared["inputs"].get("special_endpoint_classes", []):
-        return bool(v["switches"]["fallback"])
     if cid in HW_CLASSES:
         return bool(v["switches"]["fallback"] and v["switches"]["hw"])
     if not v["switches"]["fallback"]:
@@ -261,7 +259,6 @@ def run_checks(facts, declared, strict_residuals=False):
         if not sw["hw"] and "mirrors.huaweicloud.com" in names:
             fail("I-S1", f"third input disabled but mirrors.huaweicloud.com server present in {sw}")
         peer_pass = []
-        endpoint_seen = False
         for cid in corpus.CLASS_BY_ID:
             if not _expected_peer(declared, v, cid):
                 continue
@@ -275,15 +272,6 @@ def run_checks(facts, declared, strict_residuals=False):
                 if r.get("location") != "/":
                     fail("I-N1", f"pass-through class {cid} unexpectedly matched location {r.get('location')} in {sw}")
                 peer_pass.append(cid)
-            if cid in declared["inputs"].get("special_endpoint_classes", []):
-                endpoint_seen = True
-                if r.get("location") != "/__passthrough":
-                    fail("I-N1", f"internal passthrough endpoint matched location {r.get('location')} in {sw}")
-                if r.get("final_status") != "302":
-                    fail("I-N1", f"internal passthrough endpoint status={r.get('final_status')} expected=302 in {sw}")
-                resid("R-N1-INTERNAL-PASSTHROUGH-ENDPOINT", f"client can request /__passthrough on fallback ACL; exact location returns 302 with empty Location ({sw['profile']})")
-        if declared["inputs"].get("special_endpoint_classes") and not endpoint_seen:
-            fail("I-N1", f"internal passthrough endpoint not peer-routed in {sw}")
         if sorted(peer_pass) != sorted(declared["inputs"]["pass_through_classes"]):
             fail("I-N1", f"peer pass-through set {sorted(peer_pass)} != declared {sorted(declared['inputs']['pass_through_classes'])} in {sw}")
     # R-N1 residual is expected for mirror case/no-slash classes (ACL -i vs nginx ~)
@@ -421,6 +409,13 @@ def run_checks(facts, declared, strict_residuals=False):
                         fail("I-T1", f"{cid} outside redirect {target!r} was followed/rewritten: status={r.get('final_status')} loc={r.get('client_location')} attempts={attempts}")
                     resid("R-T1-OUTSIDE-3XX-PASSTHROUGH", f"{cid} outside={target}")
                     counts["follow_outside"] += 1
+                # empty Location after follow: internal /__passthrough guard returns declared 502 (no 302 empty)
+                guard_code = str(declared["follow"].get("empty_location_guard", "502"))
+                r = simulate(facts, v, cid, scenario=Scenario(per_host={primary: Outcome(status="302", location=None)}))
+                attempts = [a["host"] for a in r.get("attempts", [])]
+                if r.get("final_status") != guard_code or r.get("client_location") not in (None, "") or len(attempts) != 1:
+                    fail("I-T1", f"{cid} 3xx with empty Location expected guard {guard_code}, got status={r.get('final_status')} loc={r.get('client_location')} attempts={attempts} ({profile})")
+                counts["follow_empty_guard"] += 1
         # terminal 3xx for non-follow chain classes (primary location has no 3xx mapping)
         for cid in ALL_CHAIN_CLASSES:
             if cid in HW_CLASSES and not sw["hw"]:

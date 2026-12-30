@@ -210,6 +210,7 @@ def _normalize_nginx(ast):
                 "return": loc.get("return"),
                 "proxy_ssl_name": loc["proxy_ssl_name"],
                 "if_return": loc["if_return"],
+                "internal": loc.get("internal", False),
                 "error_pages": sorted((_norm_ep(e) for e in loc["error_pages"]),
                                       key=lambda x: (x["target"], x.get("code_set", "zz"))),
                 "headers": loc["headers"],

@@ -109,7 +109,7 @@ def _eval(expr, env):
     return re.sub(r"\$(?:([0-9]+)|([A-Za-z_][A-Za-z0-9_]*))", repl, expr)
 
 
-def _match_location(nginx, host, path):
+def _match_location(nginx, host, path, allow_internal=False):
     servers = nginx.get("servers", [])
     if not servers:
         _err("nginx artifact has no servers")
@@ -131,6 +131,8 @@ def _match_location(nginx, host, path):
     regex = None
     for loc in chosen["locations"]:
         if loc["kind"] == "named":
+            continue
+        if loc.get("internal") and not allow_internal:
             continue
         if loc["kind"] == "exact" and loc["pattern"] == path:
             exact = loc
@@ -292,25 +294,20 @@ def _run_location(facts, nginx, loc, env, scenario, kind, client_host, client_pa
     flags = []
     for var, expr in loc.get("sets", []):
         env[var[1:]] = _eval(expr, env)
-    if loc.get("return"):
-        ret = loc["return"]
-        loc_target = _eval(ret["expr"], env)
-        return {
-            "attempts": [],
-            "final_status": ret["code"],
-            "client_location": loc_target,
-            "body": None,
-            "location": loc["name"] or loc["pattern"],
-            "flags": ["client_redirect_from_return"] + flags,
-            "loop_bounded": False,
-        }
     if loc.get("if_return"):
         ir = loc["if_return"]
         cond = ir["cond"]
         val = env.get(cond["var"].lstrip("$"), "")
-        flags_re = re.IGNORECASE if cond["op"] == "!~*" else 0
-        matched = bool(re.search(cond["regex"], val, flags_re))
-        reject = (not matched) if cond["op"].startswith("!") else matched
+        op = cond["op"]
+        if op in ("!~*", "!~", "~*", "~"):
+            flags_re = re.IGNORECASE if op in ("!~*", "~*") else 0
+            matched = bool(re.search(cond["regex"], val, flags_re))
+            reject = (not matched) if op.startswith("!") else matched
+        elif op in ("=", "!="):
+            eq = (val == cond.get("value", ""))
+            reject = eq if op == "=" else (not eq)
+        else:
+            _err(f"unsupported if operator {op!r}")
         if reject:
             if ir.get("action") == "rewrite":
                 if depth + 1 > MAX_INTERNAL_REDIRECTS:
@@ -319,7 +316,7 @@ def _run_location(facts, nginx, loc, env, scenario, kind, client_host, client_pa
                         "body": None, "location": loc["name"] or loc["pattern"],
                         "flags": ["loop_bounded_500"], "loop_bounded": True,
                     }
-                _, nxt, _ = _match_location(nginx, client_host, ir["target"])
+                _, nxt, _ = _match_location(nginx, client_host, ir["target"], allow_internal=True)
                 sub = _run_location(facts, nginx, nxt, env, scenario, kind, client_host,
                                     ir["target"], "", depth + 1)
                 return {
@@ -329,19 +326,34 @@ def _run_location(facts, nginx, loc, env, scenario, kind, client_host, client_pa
                     "body": sub.get("body"),
                     "content_type": sub.get("content_type"),
                     "location": sub.get("location"),
-                    "flags": ["internal_passthrough_302"] + flags + sub["flags"],
+                    "flags": ["internal_passthrough_redirect"] + flags + sub["flags"],
                     "loop_bounded": sub.get("loop_bounded", False),
                 }
-            loc_target = _eval(ir["return_expr"], env)
+            rexpr = ir.get("return_expr")
+            loc_target = _eval(rexpr, env) if rexpr is not None else None
             return {
                 "attempts": attempts,
                 "final_status": ir["return_code"],
                 "client_location": loc_target,
                 "body": None,
                 "location": loc["name"] or loc["pattern"],
-                "flags": ["client_redirect_from_follow"] + flags,
+                "flags": (["client_redirect_from_follow"] if loc_target else
+                          ["internal_guard_" + ir["return_code"]]) + flags,
                 "loop_bounded": False,
             }
+    if loc.get("return"):
+        ret = loc["return"]
+        loc_target = _eval(ret["expr"], env) if ret.get("expr") is not None else None
+        return {
+            "attempts": [],
+            "final_status": ret["code"],
+            "client_location": loc_target,
+            "body": None,
+            "location": loc["name"] or loc["pattern"],
+            "flags": (["client_redirect_from_return"] if loc_target else
+                      ["internal_guard_" + ret["code"]]) + flags,
+            "loop_bounded": False,
+        }
     target = _eval(loc["proxy_pass"], env)
     thost, tpath, tquery = _parse_target(target)
     attempts.append({"host": thost, "target": target, "loc": loc["name"] or loc["pattern"]})

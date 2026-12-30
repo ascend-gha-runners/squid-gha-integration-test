@@ -5,7 +5,7 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 
 # Squid fallback 模型：提取、验证与漂移处理
 
-配套：父仓 squid-fallback-onboarding（设计/接入/发布/回滚）、squid-test（套件触发）、ADR 0090（ascend-ci-deployment/docs/adr/0090-squid镜像源回退代理.md）、事故 issue https://github.com/opensourceways/ascend-ci-deployment/issues/3655 、PR #3654 https://github.com/opensourceways/ascend-ci-deployment/pull/3654 、#3657 修复（当前基线 head 1387fce60）。
+配套：父仓 squid-fallback-onboarding（设计/接入/发布/回滚）、squid-test（套件触发）、ADR 0090（ascend-ci-deployment/docs/adr/0090-squid镜像源回退代理.md）、事故 issue https://github.com/opensourceways/ascend-ci-deployment/issues/3655 、PR #3654 https://github.com/opensourceways/ascend-ci-deployment/pull/3654 、#3657 修复（当前基线 head 9892d9de1）。
 本 skill 位于 squid-gha-integration-test 仓库；模型入口 test-squid/fallback-model/（M1=离线模型校验，W12=手动运行时 hash/消费者 oracle）。
 
 ## 1. 何时用 / 不适用
@@ -23,7 +23,7 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 ## 2. 事实来源、provenance、不得手改 facts
 
 - 单一来源：extract.py（本地 helm 渲染 ascend-ci-deployment -> 规范化 semantic facts）。facts/snapshot.json 禁止手改；check_drift.py 只比较 semantic_hash + provenance 源文件 sha256。
-- enabled 基线：PR #3654 分支 feat/remove-rust-fallback head 1387fce60（含 #3657）；disabled/回滚基线 origin/main 2e7d90b86（#3656）由 fallback=false 16 变体覆盖。详见 test-squid/fallback-model/facts/SOURCE.md。
+- enabled 基线：PR #3654 分支 feat/remove-rust-fallback head 9892d9de1（含 #3657 + follow-up：/__passthrough internal、空 Location 502、$saved_uri 无条件初始化）；disabled/回滚基线 origin/main 2e7d90b86（#3656）由 fallback=false 16 变体覆盖。详见 test-squid/fallback-model/facts/SOURCE.md。
 - PR #3654 合并后：从 main 重新 extract，更新 source_ref/source_commit 与 SOURCE/README；语义有变则按 §4 更新 declared。
 - 脱敏：facts 只放派生事实（ACL/链/码集/白名单/sub_filter/缓存/helper 决策/集群矩阵），不含 raw squid.conf/nginx.conf、注释、镜像 tag、无关 values、Secret；git-cdn/gh-proxy 目标为占位符。不要把私有仓 raw 配置或凭据贴进公开 repo/PR。
 - declared/expectations.json 是独立人工语义契约（链/码集/白名单/允许前缀/companion/缓存分类/集群矩阵/residual allowlist），不是配置副本；facts 与 declared 互相校验；禁止把 checker 失败自动同步成 declared。
@@ -37,7 +37,7 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 
 ## 4. 更新模型步骤（extract -> drift -> declared -> check -> mutations -> 文档）
 
-1. 读源：ascend-ci-deployment 目标 ref 的 chart/templates/fallback-proxy-nginx-conf*.yaml、configmap.yaml、values.yaml、cluster values、tests/test_squid_source_fallback.py、ADR 0090/AGENTS、PR #3654 说明；核对 head（git ls-remote origin refs/heads/feat/remove-rust-fallback；当前基线 1387fce60）。
+1. 读源：ascend-ci-deployment 目标 ref 的 chart/templates/fallback-proxy-nginx-conf*.yaml、configmap.yaml、values.yaml、cluster values、tests/test_squid_source_fallback.py、ADR 0090/AGENTS、PR #3654 说明；核对 head（git ls-remote origin refs/heads/feat/remove-rust-fallback；当前基线 9892d9de1）。
 2. 刷新 facts（一条命令）：
    python3 test-squid/fallback-model/extract.py --deployment-root <archive-dir> --source-commit <sha> --out test-squid/fallback-model/facts/snapshot.json --semantic-diff
    - 只改注释/镜像 tag/无关 values：重跑后 --semantic-diff 输出 none（仅 provenance/source hash 变化）-> 提交 provenance 更新即可，无语义 churn；
@@ -77,9 +77,9 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 
 ## 7. 常见坑
 
-- 3xx：白名单外经 /__passthrough 透传 302（#3657 修递归 500，但仍是 residual）；白名单内无显式跳数，循环依赖 nginx 10 次->500；终态/R2 分支 3xx 直接透传；sub_filter 只归一化 R2/ftp/mirror，DPO/pypi.org 回退页 files.pythonhosted 是外链 residual；mirror 输入回退页切 download.pytorch.org（host/cache-key 漂移）。
+- 3xx：白名单外经 /__passthrough 透传 302（#3657 修递归 500，但仍是 residual）；#3657 follow-up 后 /__passthrough 为 internal + 空 Location 502 兜底；白名单内无显式跳数，循环依赖 nginx 10 次->500；终态/R2 分支 3xx 直接透传；sub_filter 只归一化 R2/ftp/mirror，DPO/pypi.org 回退页 files.pythonhosted 是外链 residual；mirror 输入回退页切 download.pytorch.org（host/cache-key 漂移）。
 - companion：.whl.metadata 落 location / 仅 DPO（不在 mirror 链）；PEP658 metadata 为 binary/octet-stream，默认 sub_filter_types=text/html 不命中；不要用“看起来像 HTML”的 mock 当成真实内容类型。
-- ACL/nginx：mirror ACL 用 -i 但 nginx ~ 大小写敏感；无尾斜杠/大写路径落 location /；download.pytorch.org 是整域 ACL（非仅 /whl/cpu，/__passthrough 客户端可达 -> 302 空 Location residual）。
+- ACL/nginx：mirror ACL 用 -i 但 nginx ~ 大小写敏感；无尾斜杠/大写路径落 location /；download.pytorch.org 是整域 ACL（非仅 /whl/cpu）；/__passthrough 为 internal，外部直接访问落 location /（不再暴露 302 空 Location；旧 residual 已移除）。
 - sub_filter：只有 text/html 生效；location 级 proxy_set_header 会覆盖 http 级继承 -> 需显式 Accept-Encoding ""；上游压缩则不改写；hash/query/root-relative 必须保留（不要只 grep 目标前缀）。
 - 缓存：refresh_pattern 首匹配；cache deny 优先；.whl 长 TTL 有 ignore-reload/override-expire/ignore-no-store；pip_metadata deny 仅防缓存不保同链；/pypi-packages/.zip 等落 catch-all（受源站 max-age 影响）；不要全局剥 Cache-Control/Expires。
 - 私有仓/CI：ascend-ci-deployment 私有，integration 公开 CI 不能直接拉取；facts 快照由本地 generate；ubuntu-latest 上 M1 纯 stdlib、零网络；fallback-e2e 需注入 squid 的 runner（默认 gy-006），ubuntu-latest 不适用。
@@ -91,7 +91,7 @@ description: "验证 squid.fallbackProxy 回退链时调用：从 ascend-ci-depl
 
 - [ ] facts 由 extract.py 生成；SOURCE/README 记录 source_ref/source_commit（PR #3654 合并后已从 main 重提）；
 - [ ] --semantic-diff 已 review；无手改 facts/snapshot.json；declared 已同步语义契约；
-- [ ] check.py 通过：hard_failures=0；residuals 全在 allowlist（当前 8 条）；mutations 13/13 检出；覆盖率/矩阵计数见 report；
+- [ ] check.py 通过：hard_failures=0；residuals 全在 allowlist（当前 7 条）；mutations 13/13 检出；覆盖率/矩阵计数见 report；
 - [ ] strict 扩展：无静默未知项；新增 parser/simulator 有 fixture/test；
 - [ ] W8/W10/W11 未被重复/破坏；W12（如运行）hash/外链/#sha256 结果与 observed/WARN 记录；
 - [ ] CASES/META/README/SOURCE/PR body 更新；residual/未运行项/冲突与合并顺序写明；

@@ -22,8 +22,12 @@ http {
     server {
         listen 127.0.0.1:8443 ssl;
         server_name example.test;
-        if ($saved_uri = "") { set $saved_uri $uri; }
-        location = /__passthrough { return 302 $saved_redirect_location; }
+        set $saved_uri $uri;
+        location = /__passthrough {
+            internal;
+            if ($saved_redirect_location = "") { return 502; }
+            return 302 $saved_redirect_location;
+        }
         sub_filter 'https://a.test/x/' 'https://b.test/x/';
         location ~ ^/html/(.*)$ {
             set $target "https://up.test/$1$is_args$args";
@@ -96,6 +100,10 @@ class NginxParserTest(unittest.TestCase):
         self.assertEqual(srv["sub_filters"], [["https://a.test/x/", "https://b.test/x/"]])
         exact = next(l for l in srv["locations"] if l["kind"] == "exact")
         self.assertEqual(exact["pattern"], "/__passthrough")
+        self.assertTrue(exact["internal"])
+        self.assertEqual(exact["if_return"]["cond"]["op"], "=")
+        self.assertEqual(exact["if_return"]["return_code"], "502")
+        self.assertIsNone(exact["if_return"]["return_expr"])
         self.assertEqual(exact["return"], {"code": "302", "expr": "$saved_redirect_location"})
         follow = next(l for l in srv["locations"] if l["name"] == "@follow")
         self.assertEqual(follow["if_return"]["action"], "rewrite")
@@ -123,7 +131,7 @@ class NginxParserTest(unittest.TestCase):
             parse_nginx(bad)
 
     def test_unknown_if_operator_fails_strict(self):
-        bad = NGINX.replace("!~*", "~", 1)
+        bad = NGINX.replace("!~*", "!~~", 1)
         with self.assertRaises(UnknownElement):
             parse_nginx(bad)
 

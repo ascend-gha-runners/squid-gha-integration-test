@@ -209,9 +209,7 @@
       "dpo_other",
       "pytorch_pth",
       "mirror_no_slash",
-      "mirror_uppercase"
-    ],
-    "special_endpoint_classes": [
+      "mirror_uppercase",
       "dpo_passthrough_endpoint"
     ]
   },
@@ -566,6 +564,7 @@
     ]
   },
   "follow": {
+    "empty_location_guard": "502",
     "required_groups": {
       "dpo_pytorch_follow": [
         "dpo_index",
@@ -767,11 +766,6 @@
       "id": "R-N1-ACL-NGINX-CASE-BOUNDARY",
       "reason": "mirror.sjtu ACL -i 但 nginx ~ 大小写敏感；无尾斜杠/大写边界落 location / 透传",
       "tracking": "fallback model follow-up (issue #3655)"
-    },
-    {
-      "id": "R-N1-INTERNAL-PASSTHROUGH-ENDPOINT",
-      "reason": "download.pytorch.org ACL 为整域，客户端可直接请求 /__passthrough 命中精确 location，返回 302 且 Location 为空（#3657 内部块的外部可见面）",
-      "tracking": "observed 2026-12-30; #3657 follow-up"
     }
   ]
 }

@@ -30,7 +30,7 @@ _SERVER_SAFE = {"listen", "server_name"}
 _LOCATION_SUPPORTED = {
     "set", "proxy_pass", "proxy_set_header", "proxy_ssl_name",
     "proxy_read_timeout", "proxy_connect_timeout", "error_page", "if",
-    "return", "sub_filter", "sub_filter_types",
+    "return", "sub_filter", "sub_filter_types", "internal",
 }
 
 
@@ -153,9 +153,14 @@ def _follow_cond(args, where):
         args = [args[0][1:], args[1], args[2]]
     else:
         raise UnknownElement(f"{where}: unsupported if condition {args!r}")
-    if len(args) != 3 or args[1] not in ("!~*", "!~"):
+    if len(args) != 3:
         raise UnknownElement(f"{where}: unsupported if condition {args!r}")
-    return {"var": args[0], "op": args[1], "regex": args[2]}
+    var, op, val = args
+    if op in ("!~*", "!~", "~*", "~"):
+        return {"var": var, "op": op, "regex": val}
+    if op in ("=", "!="):
+        return {"var": var, "op": op, "value": val}
+    raise UnknownElement(f"{where}: unsupported if operator {op!r} in {args!r}")
 
 
 def parse_nginx(text: str):
@@ -249,6 +254,13 @@ def parse_nginx(text: str):
                             f"server {names}: unsupported directive inside server if: {n2} {a2!r}"
                         )
                 continue
+            elif name == "set":
+                # Logging-only server init (#3657 follow-up): set $saved_uri $uri;
+                if args[:1] != ["$saved_uri"] or len(args) != 2:
+                    raise UnknownElement(
+                        f"server {names}: only set $saved_uri is supported at server level, got {args!r}"
+                    )
+                continue
             elif name == "location":
                 if children is None:
                     raise UnknownElement("location must be a block")
@@ -258,7 +270,7 @@ def parse_nginx(text: str):
             else:
                 raise UnknownElement(_err_guidance(f"server {names}", name, _SERVER_SAFE | {
                     "sub_filter", "sub_filter_types", "sub_filter_once",
-                    "proxy_set_header", "location",
+                    "proxy_set_header", "location", "if", "set",
                 }))
         if not names:
             raise UnknownElement("server block without server_name")
@@ -320,6 +332,7 @@ def _parse_location(largs, children, server_sub_filters, server_sftypes, server_
     error_pages = []
     if_return = None
     top_return = None
+    internal_flag = False
     own_headers = []
     own_sub_filters = []
     sftypes = None
@@ -352,9 +365,9 @@ def _parse_location(largs, children, server_sub_filters, server_sftypes, server_
             rets = []
             for n2, a2, c2 in c:
                 if n2 == "return":
-                    if c2 is not None or len(a2) != 2:
+                    if c2 is not None or len(a2) not in (1, 2):
                         raise UnknownElement(f"unsupported return {a2!r}")
-                    rets.append(("return", (a2[0], a2[1])))
+                    rets.append(("return", (a2[0], a2[1] if len(a2) == 2 else None)))
                 elif n2 == "rewrite":
                     if c2 is not None or len(a2) < 2:
                         raise UnknownElement(f"unsupported rewrite {a2!r}")
@@ -380,6 +393,10 @@ def _parse_location(largs, children, server_sub_filters, server_sftypes, server_
             if top_return is not None:
                 raise UnknownElement("multiple top-level return directives in one location")
             top_return = {"code": args[0], "expr": args[1]}
+        elif name == "internal":
+            if args:
+                raise UnknownElement(f"internal takes no arguments, got {args!r}")
+            internal_flag = True
         elif name == "sub_filter":
             if c is not None or len(args) != 2:
                 raise UnknownElement(f"malformed sub_filter {args!r}")
@@ -427,6 +444,7 @@ def _parse_location(largs, children, server_sub_filters, server_sftypes, server_
         "proxy_read_timeout": proxy_read_timeout or None,
         "proxy_connect_timeout": proxy_connect_timeout or None,
         "if_return": if_return,
+        "internal": internal_flag,
         "error_pages": error_pages,
         "headers": headers,
         "host_header": host_expr,

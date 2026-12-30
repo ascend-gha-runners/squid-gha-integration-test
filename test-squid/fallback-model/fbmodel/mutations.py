@@ -75,7 +75,7 @@ def m_delete_whitelist_host(facts):
     for s in nginx["servers"]:
         for loc in s["locations"]:
             ir = loc.get("if_return")
-            if ir and "ftp\\.sjtu\\.edu\\.cn|" in ir["cond"]["regex"]:
+            if ir and "regex" in ir["cond"] and "ftp\\.sjtu\\.edu\\.cn|" in ir["cond"]["regex"]:
                 ir["cond"]["regex"] = ir["cond"]["regex"].replace("ftp\\.sjtu\\.edu\\.cn|", "")
                 changed = True
     if not changed:
