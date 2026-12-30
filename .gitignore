@@ -1,1 +1,5 @@
 test-squid/__pycache__
+
+# Python caches in fallback-model
+test-squid/fallback-model/**/__pycache__
+*.pyc

@@ -1,0 +1,771 @@
+{
+  "schema": 1,
+  "note": "Semantic contract only (no config full text). Maintained with the model; extract.py facts and this file must agree.",
+  "switch_grid": {
+    "variants": 80,
+    "fallback_on": 64,
+    "fallback_off": 16
+  },
+  "clusters": {
+    "expected_count": 16,
+    "expected": {
+      "gy-006": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "aiframe": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "cn12-001": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "gy-001": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "gy-002": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": false,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "gy-003": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "gy-004": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "gy-005": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "hk-001": {
+        "profile": "hk",
+        "fallback": true,
+        "hw": true,
+        "mirror": false,
+        "gitCdn": true,
+        "pytorchIndex": false,
+        "pytorchWheel": false
+      },
+      "mind": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "sh-001": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": false,
+        "pytorchWheel": false
+      },
+      "sh-002": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "wlcb-001": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      },
+      "wlcb-002": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": false,
+        "pytorchWheel": true
+      },
+      "ci-guiyang-003": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": false,
+        "pytorchWheel": false
+      },
+      "suzhou-lab-shanghai1": {
+        "profile": "domestic",
+        "fallback": true,
+        "hw": false,
+        "mirror": true,
+        "gitCdn": true,
+        "pytorchIndex": true,
+        "pytorchWheel": false
+      }
+    }
+  },
+  "inputs": {
+    "canonical_hosts": [
+      "download.pytorch.org",
+      "mirror.sjtu.edu.cn",
+      "mirrors.huaweicloud.com"
+    ],
+    "acl_allowed_hosts": {
+      "base": [
+        "download.pytorch.org",
+        "mirror.sjtu.edu.cn"
+      ],
+      "third_input": "mirrors.huaweicloud.com"
+    },
+    "fallback_methods": [
+      "GET",
+      "HEAD"
+    ],
+    "forbidden_acl_hosts": [
+      "ftp.sjtu.edu.cn",
+      "s3.jcloud.sjtu.edu.cn",
+      "download-r2.pytorch.org",
+      "repo.huaweicloud.com",
+      "mirrors.ustc.edu.cn",
+      "mirror.nju.edu.cn",
+      "pypi.org",
+      "files.pythonhosted.org",
+      "rsproxy.cn",
+      "proxy.golang.org",
+      "goproxy.cn",
+      "registry.npmjs.org",
+      "registry.npmmirror.com",
+      "conda.anaconda.org",
+      "repo.anaconda.com",
+      "archive.ubuntu.com",
+      "ports.ubuntu.com",
+      "repo.openeuler.org",
+      "github.com",
+      "raw.githubusercontent.com",
+      "static.rust-lang.org",
+      "sh.rustup.rs",
+      "index.crates.io",
+      "static.crates.io"
+    ],
+    "path_acl_patterns": [
+      "^/(pytorch-wheels|pypi-packages)(/|$)",
+      "^/repository/pypi/(simple|packages)/"
+    ],
+    "peer_acl_rule_deny_connect": true,
+    "pass_through_classes": [
+      "dpo_whl_cpu_no_slash",
+      "dpo_uppercase",
+      "dpo_other",
+      "pytorch_pth",
+      "mirror_no_slash",
+      "mirror_uppercase",
+      "dpo_passthrough_endpoint"
+    ]
+  },
+  "chains": {
+    "pytorch_index": {
+      "domestic": [
+        "mirror.sjtu.edu.cn",
+        "download.pytorch.org"
+      ],
+      "hk": [
+        "download.pytorch.org",
+        "download-r2.pytorch.org",
+        "mirror.sjtu.edu.cn"
+      ]
+    },
+    "mirror_pytorch": {
+      "domestic": [
+        "mirror.sjtu.edu.cn",
+        "download.pytorch.org"
+      ],
+      "hk": [
+        "mirror.sjtu.edu.cn",
+        "download.pytorch.org"
+      ]
+    },
+    "r2_wheel": {
+      "domestic": [
+        "download-r2.pytorch.org",
+        "download.pytorch.org"
+      ],
+      "hk": [
+        "download-r2.pytorch.org",
+        "download.pytorch.org"
+      ]
+    },
+    "dpo_passthrough": {
+      "domestic": [
+        "download.pytorch.org"
+      ],
+      "hk": [
+        "download.pytorch.org"
+      ]
+    },
+    "metadata_dpo_only": {
+      "domestic": [
+        "download.pytorch.org"
+      ],
+      "hk": [
+        "download.pytorch.org"
+      ]
+    },
+    "pypi_packages": {
+      "domestic": [
+        "mirror.sjtu.edu.cn",
+        "ftp.sjtu.edu.cn",
+        "download.pytorch.org"
+      ],
+      "hk": [
+        "mirror.sjtu.edu.cn",
+        "ftp.sjtu.edu.cn",
+        "download.pytorch.org"
+      ]
+    },
+    "mirror_pypi_packages": {
+      "domestic": [
+        "mirror.sjtu.edu.cn",
+        "ftp.sjtu.edu.cn",
+        "download.pytorch.org"
+      ],
+      "hk": [
+        "mirror.sjtu.edu.cn",
+        "ftp.sjtu.edu.cn",
+        "download.pytorch.org"
+      ]
+    },
+    "hw_simple": {
+      "domestic": [
+        "repo.huaweicloud.com",
+        "mirrors.ustc.edu.cn",
+        "mirror.nju.edu.cn",
+        "pypi.org"
+      ],
+      "hk": [
+        "repo.huaweicloud.com",
+        "pypi.org",
+        "mirrors.ustc.edu.cn",
+        "mirror.nju.edu.cn"
+      ]
+    },
+    "hw_packages": {
+      "domestic": [
+        "repo.huaweicloud.com",
+        "mirror.nju.edu.cn",
+        "files.pythonhosted.org"
+      ],
+      "hk": [
+        "repo.huaweicloud.com",
+        "files.pythonhosted.org",
+        "mirror.nju.edu.cn"
+      ]
+    }
+  },
+  "chain_codeset": {
+    "pytorch_index": "pytorch",
+    "mirror_pytorch": "pytorch",
+    "r2_wheel": "pytorch",
+    "dpo_passthrough": "pytorch",
+    "metadata_dpo_only": "pytorch",
+    "pypi_packages": "pytorch",
+    "mirror_pypi_packages": "pytorch",
+    "hw_simple": "mirror",
+    "hw_packages": "mirror"
+  },
+  "class_to_chain": {
+    "dpo_index": "pytorch_index",
+    "dpo_pkg_index": "pytorch_index",
+    "dpo_index_query": "pytorch_index",
+    "dpo_pytorch_wheels_index": "pytorch_index",
+    "dpo_pytorch_wheels_torch": "pytorch_index",
+    "dpo_canonical_wheel": "pytorch_index",
+    "dpo_pytorch_wheels_wheel": "pytorch_index",
+    "mirror_pytorch_index": "mirror_pytorch",
+    "mirror_pytorch_torch": "mirror_pytorch",
+    "mirror_pytorch_wheel": "mirror_pytorch",
+    "mirror_index_query": "mirror_pytorch",
+    "dpo_whl_cu128_wheel": {
+      "wheel_off": "dpo_passthrough",
+      "wheel_on": "r2_wheel"
+    },
+    "dpo_wheel_metadata": "metadata_dpo_only",
+    "dpo_pypi_packages_object": "pypi_packages",
+    "dpo_pypi_packages_metadata": "pypi_packages",
+    "mirror_pypi_packages": "mirror_pypi_packages",
+    "mirror_pypi_packages_metadata": "mirror_pypi_packages",
+    "hw_simple": "hw_simple",
+    "hw_uppercase_simple": "hw_simple",
+    "hw_packages_object": "hw_packages",
+    "hw_packages_metadata": "hw_packages"
+  },
+  "code_sets": {
+    "mirror": [
+      "400",
+      "401",
+      "402",
+      "403",
+      "404",
+      "405",
+      "406",
+      "407",
+      "408",
+      "409",
+      "410",
+      "411",
+      "412",
+      "413",
+      "414",
+      "415",
+      "416",
+      "417",
+      "419",
+      "420",
+      "421",
+      "422",
+      "423",
+      "424",
+      "425",
+      "426",
+      "427",
+      "428",
+      "429",
+      "430",
+      "431",
+      "432",
+      "433",
+      "434",
+      "435",
+      "436",
+      "437",
+      "438",
+      "439",
+      "440",
+      "441",
+      "442",
+      "443",
+      "444",
+      "445",
+      "446",
+      "447",
+      "448",
+      "449",
+      "450",
+      "451",
+      "452",
+      "453",
+      "454",
+      "455",
+      "456",
+      "457",
+      "458",
+      "459",
+      "460",
+      "461",
+      "462",
+      "463",
+      "464",
+      "465",
+      "466",
+      "467",
+      "468",
+      "469",
+      "470",
+      "471",
+      "472",
+      "473",
+      "474",
+      "475",
+      "476",
+      "477",
+      "478",
+      "479",
+      "480",
+      "481",
+      "482",
+      "483",
+      "484",
+      "485",
+      "486",
+      "487",
+      "488",
+      "489",
+      "490",
+      "491",
+      "492",
+      "493",
+      "494",
+      "495",
+      "496",
+      "497",
+      "498",
+      "500",
+      "501",
+      "502",
+      "503",
+      "504",
+      "505",
+      "506",
+      "507",
+      "508",
+      "509",
+      "510",
+      "511",
+      "512",
+      "513",
+      "514",
+      "515",
+      "516",
+      "517",
+      "518",
+      "519",
+      "520",
+      "521",
+      "522",
+      "523",
+      "524",
+      "525",
+      "526",
+      "527",
+      "528",
+      "529",
+      "530",
+      "531",
+      "532",
+      "533",
+      "534",
+      "535",
+      "536",
+      "537",
+      "538",
+      "539",
+      "540",
+      "541",
+      "542",
+      "543",
+      "544",
+      "545",
+      "546",
+      "547",
+      "548",
+      "549",
+      "550",
+      "551",
+      "552",
+      "553",
+      "554",
+      "555",
+      "556",
+      "557",
+      "558",
+      "559",
+      "560",
+      "561",
+      "562",
+      "563",
+      "564",
+      "565",
+      "566",
+      "567",
+      "568",
+      "569",
+      "570",
+      "571",
+      "572",
+      "573",
+      "574",
+      "575",
+      "576",
+      "577",
+      "578",
+      "579",
+      "580",
+      "581",
+      "582",
+      "583",
+      "584",
+      "585",
+      "586",
+      "587",
+      "588",
+      "589",
+      "590",
+      "591",
+      "592",
+      "593",
+      "594",
+      "595",
+      "596",
+      "597",
+      "598",
+      "599"
+    ],
+    "pytorch": [
+      "502",
+      "503",
+      "504"
+    ],
+    "follow": [
+      "301",
+      "302",
+      "303",
+      "307",
+      "308"
+    ]
+  },
+  "follow": {
+    "empty_location_guard": "502",
+    "required_groups": {
+      "dpo_pytorch_follow": [
+        "dpo_index",
+        "dpo_pkg_index",
+        "dpo_index_query",
+        "dpo_pytorch_wheels_index",
+        "dpo_pytorch_wheels_torch",
+        "dpo_canonical_wheel",
+        "dpo_pytorch_wheels_wheel"
+      ],
+      "mirror_pytorch_follow": [
+        "mirror_pytorch_index",
+        "mirror_pytorch_torch",
+        "mirror_pytorch_wheel",
+        "mirror_index_query"
+      ],
+      "pypi_packages_follow": [
+        "dpo_pypi_packages_object",
+        "dpo_pypi_packages_metadata",
+        "mirror_pypi_packages",
+        "mirror_pypi_packages_metadata"
+      ]
+    },
+    "required_hosts": {
+      "dpo_pytorch_follow": {
+        "domestic": [
+          "https://ftp.sjtu.edu.cn/x",
+          "https://s3.jcloud.sjtu.edu.cn/x",
+          "https://download-r2.pytorch.org/x",
+          "https://download.pytorch.org/x"
+        ],
+        "hk": [
+          "https://ftp.sjtu.edu.cn/x",
+          "https://s3.jcloud.sjtu.edu.cn/x",
+          "https://download-r2.pytorch.org/x",
+          "https://download.pytorch.org/x",
+          "https://mirror.sjtu.edu.cn/x"
+        ]
+      },
+      "mirror_pytorch_follow": {
+        "domestic": [
+          "https://ftp.sjtu.edu.cn/x",
+          "https://s3.jcloud.sjtu.edu.cn/x",
+          "https://download-r2.pytorch.org/x",
+          "https://download.pytorch.org/x",
+          "https://mirror.sjtu.edu.cn/x"
+        ],
+        "hk": [
+          "https://ftp.sjtu.edu.cn/x",
+          "https://s3.jcloud.sjtu.edu.cn/x",
+          "https://download-r2.pytorch.org/x",
+          "https://download.pytorch.org/x",
+          "https://mirror.sjtu.edu.cn/x"
+        ]
+      },
+      "pypi_packages_follow": {
+        "domestic": [
+          "https://ftp.sjtu.edu.cn/x",
+          "https://s3.jcloud.sjtu.edu.cn/x",
+          "https://mirror.sjtu.edu.cn/x",
+          "https://download.pytorch.org/x"
+        ],
+        "hk": [
+          "https://ftp.sjtu.edu.cn/x",
+          "https://s3.jcloud.sjtu.edu.cn/x",
+          "https://mirror.sjtu.edu.cn/x",
+          "https://download.pytorch.org/x"
+        ]
+      }
+    },
+    "outside_targets": [
+      "https://files.pythonhosted.org/packages/00/05/filelock-4.2.9-py3-none-any.whl",
+      "https://pypi.org/simple/requests/",
+      "https://evil.example/x.whl",
+      "http://ftp.sjtu.edu.cn/pytorch-wheels/cpu/x.whl",
+      "//ftp.sjtu.edu.cn/pytorch-wheels/cpu/x.whl",
+      "https://ftp.sjtu.edu.cn:443/pytorch-wheels/cpu/x.whl",
+      "relative/path.whl",
+      "/pypi-packages/00/05/filelock.whl"
+    ]
+  },
+  "sub_filter": {
+    "types": [
+      "text/html"
+    ],
+    "rules": [
+      [
+        "https://download-r2.pytorch.org/whl/",
+        "https://download.pytorch.org/whl/"
+      ],
+      [
+        "https://ftp.sjtu.edu.cn/pytorch-wheels/",
+        "https://download.pytorch.org/whl/"
+      ],
+      [
+        "https://mirror.sjtu.edu.cn/pytorch-wheels/",
+        "https://download.pytorch.org/whl/"
+      ]
+    ],
+    "servers_with_rules": [
+      "download.pytorch.org",
+      "mirror.sjtu.edu.cn"
+    ],
+    "hash_fragments_preserved": true,
+    "root_relative_unchanged": true,
+    "canonical_hosts": [
+      "download.pytorch.org",
+      "mirror.sjtu.edu.cn",
+      "mirrors.huaweicloud.com"
+    ],
+    "external_allowlist": []
+  },
+  "companions": {
+    "suffixes": [
+      ".sha256",
+      ".sha1",
+      ".asc",
+      ".sig",
+      ".metadata"
+    ],
+    "pairs": {
+      "dpo_wheel_metadata": "dpo_canonical_wheel",
+      "dpo_pypi_packages_metadata": "dpo_pypi_packages_object",
+      "mirror_pypi_packages_metadata": "mirror_pypi_packages",
+      "hw_packages_metadata": "hw_packages_object"
+    },
+    "rust_companions_out_of_fallback": true
+  },
+  "cache": {
+    "classes": {
+      "dpo_index": "CATCHALL_REVALIDATE",
+      "dpo_index_query": "CATCHALL_REVALIDATE",
+      "dpo_pytorch_wheels_index": "CATCHALL_REVALIDATE",
+      "dpo_canonical_wheel": "IMMUTABLE_LONG",
+      "dpo_wheel_metadata": "DENY",
+      "dpo_pypi_packages_object": "IMMUTABLE_LONG",
+      "dpo_pypi_packages_metadata": "DENY",
+      "mirror_pytorch_index": "CATCHALL_REVALIDATE",
+      "mirror_pytorch_wheel": "IMMUTABLE_LONG",
+      "mirror_pypi_packages": "IMMUTABLE_LONG",
+      "mirror_pypi_packages_metadata": "DENY",
+      "hw_simple": "SHORT_4320",
+      "hw_uppercase_simple": "SHORT_4320",
+      "hw_packages_object": "IMMUTABLE_LONG",
+      "hw_packages_metadata": "DENY",
+      "hw_other_openeuler": "DENY",
+      "hw_other_rustup": "MANIFEST_SHORT"
+    },
+    "immutable_file_url_classes": [
+      "dpo_canonical_wheel",
+      "mirror_pytorch_wheel",
+      "dpo_pypi_packages_object",
+      "hw_packages_object"
+    ],
+    "pip_metadata_url_classes": [
+      "dpo_wheel_metadata",
+      "dpo_pypi_packages_metadata",
+      "mirror_pypi_packages_metadata",
+      "hw_packages_metadata"
+    ]
+  },
+  "helper_semantics": {
+    "pytorch_rules_suppressed_when_fallback": true,
+    "rust_crates_remain_helper_when_fallback": true,
+    "fallback_only_mirror_false_keeps_only_gitcdn": true
+  },
+  "residual_allowlist": [
+    {
+      "id": "R-T1-OUTSIDE-3XX-PASSTHROUGH",
+      "reason": "非白名单 3xx 经 location = /__passthrough 透传 302 + Location（#3657 修复递归 500，但仍为客户端可见重定向）；后续可改 fail-closed 或扩白名单",
+      "tracking": "fallback model follow-up (issue #3655)"
+    },
+    {
+      "id": "R-T1-TERMINAL-3XX-PASSTHROUGH",
+      "reason": "DPO 终态 / R2 分支 / non-follow tier 的 3xx 直接透传客户端",
+      "tracking": "fallback model follow-up (issue #3655)"
+    },
+    {
+      "id": "R-T2-FOLLOW-NO-HOP-LIMIT",
+      "reason": "白名单内 follow 无显式跳数；循环依赖 nginx 10 次内部重定向上限并返回 500（#3657 只修复非白名单透传）",
+      "tracking": "observed 2026-12-30; #3657 follow-up"
+    },
+    {
+      "id": "R-C1-FILES-PYTHONHOSTED-EXTERNAL",
+      "reason": "DPO/pypi.org 回退页含 files.pythonhosted 绝对外链；sub_filter 只归一化 R2/ftp/mirror；国内靠 helper 改写，HK 直连",
+      "tracking": "observed 2026-12-30; issue #3655 follow-up"
+    },
+    {
+      "id": "R-C1-MIRROR-INPUT-CANONICAL-DRIFT",
+      "reason": "mirror.sjtu 输入的回退页被 sub_filter 改写为 download.pytorch.org 链接，客户端切 canonical host / cache key",
+      "tracking": "fallback model follow-up (issue #3655)"
+    },
+    {
+      "id": "R-C2-METADATA-DPO-ONLY",
+      "reason": ".whl.metadata 落 location / 仅 DPO，不在 mirror 回退链，与 wheel 链不一致",
+      "tracking": "observed 2026-12-30; issue #3655 follow-up"
+    },
+    {
+      "id": "R-N1-ACL-NGINX-CASE-BOUNDARY",
+      "reason": "mirror.sjtu ACL -i 但 nginx ~ 大小写敏感；无尾斜杠/大写边界落 location / 透传",
+      "tracking": "fallback model follow-up (issue #3655)"
+    }
+  ]
+}
