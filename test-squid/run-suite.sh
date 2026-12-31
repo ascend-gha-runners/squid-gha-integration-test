@@ -1525,25 +1525,29 @@ fallback-tiers() {
 # git smart fallback 组（squid.fallbackProxy.gitSmart，W9）
 #
 # 被验证系统：https://github.com/opensourceways/ascend-ci-deployment/pull/3638（chart 0.1.48；
-# gitSmart 拆成 github / gitcode 两个开关，gy-006 两个都开、hk-001 亦启用；两集群同时
-# 关闭 urlRewrite.gitCdn 302）。
-# 行为契约：
-#   正向：github.com / gitcode.com / atomgit.com 的 git smart HTTP clone/fetch
-#     （仅 upload-pack：GET/HEAD .../info/refs?service=git-upload-pack 与
-#     POST .../git-upload-pack）经 squid fallback peer → 同 Pod nginx sidecar →
-#     集群内 git-cdn（github → git-cdn-service.git-cdn.svc:8000；gitcode/atomgit →
-#     git-cdn-service.git-cdn-gitcode.svc:8000）；响应带 X-Fallback-Proxy: 1，
-#     直接 200（不再 302 到 git-cdn，无 Location）；客户端 Authorization 原样透传到
-#     git-cdn（git-cdn 再 BasicAuth 透传上游）。
+# gitSmart 拆成 github / gitcode 两个开关；当前 gy-006 等 6 集群仅开 gitcode 开关（github 关闭、
+# urlRewrite.gitCdn=true）：github upload-pack 走 gitCdn 302→git-cdn（无 fallback），
+# gitcode/atomgit upload-pack 走 fallback peer→nginx→git-cdn-gitcode（200+X-Fallback-Proxy）；
+# 旧 both-on（github/gitcode 都开、gitCdn 关闭）仍兼容）。
+# 行为契约（按 host 自适应，2026-12-31）：
+#   正向：
+#     - gitcode/atomgit：upload-pack 必须 fallback 200 + X-Fallback-Proxy: 1 + 无 Location；
+#     - github：允许 fallback 200+X-Fallback-Proxy（旧 both-on/未来 gitSmart.github 开）或
+#       gitCdn 301/302/303/307/308 + Location 命中 git-cdn/git-cdn-gitcode（无 fallback 头）；
+#       github 裸直连（既非 fallback 也非 git-cdn 302）判红。
+#     真实 git clone/fetch 经代理：gitcode/atomgit trace 命中 fallback+POST；github gitCdn 302
+#     模式 trace 要求 git-cdn Location/重定向与 POST（不要求 fallback 头）；origin 不得被 runner
+#     gitconfig 改写；partial clone lazy fetch 同 host 模式断言。
 #   负向：push（info/refs?service=git-receive-pack / git-receive-pack）与 LFS
 #     （info/lfs/objects/batch）不匹配 fallback ACL，直连 origin（无 X-Fallback-Proxy，
-#     也不得被 302 到 git-cdn）；dumb/archive/raw/API 同样不进 sidecar。
+#     也不得被 302 到 git-cdn）；dumb/archive/raw/API 同样不进 sidecar；gitcode release 直连 origin；
+#     github upload-pack 的 gitCdn 302 属合法路径，不在负向断言（仅非 upload-pack 端点判 302 残留）。
 #    gitcode release 下载（/<owner>/<repo>/releases/download/<tag>/<asset>）也不匹配
 #    upload-pack ACL：经代理直连 origin（无 X-Fallback-Proxy、无 git-cdn Location），
 #    通常 302 → file-cdn.gitcode.com；bounds 增加守护。
-# 策略自适应：探测三 host upload-pack；任一带 X-Fallback-Proxy: 1 即执行；仍是旧
-#   gitCdn 302 或全部 2xx 无 fallback 头（非 gitSmart 集群）→ 三 phase exit 2 SKIP；
-#   全部非 2xx 且无 fallback 头 → FAIL（链路异常）。
+# 策略自适应：探测三 host upload-pack，按 host 分类 mode（fallback / gitcdn302 / other）；
+#   gitcode/atomgit 必须 fallback，github 允许 fallback 或 gitcdn302；全部 host 无 fallback
+#   （非 gitSmart/仅旧 gitCdn 302）→ 三 phase exit 2 SKIP；有 fallback 但 host 模式不符 → FAIL。
 # runner gitconfig：gy-006 runner PodTemplate 的 insteadOf 清理随 PR #3638 尚未同步
 #   （ConfigMap 由 ArgoCD 管理），paths/write 阶段开头在真实 runner gitconfig 上只移除
 #   三条「github/gitcode/atomgit → git-cdn」insteadOf（先备份 runner-gitconfig.before/after
@@ -1574,6 +1578,24 @@ GS_ATOMGIT_BASE="${GIT_SMART_ATOMGIT_BASE:-https://atomgit.com}"
 GS_GIT_ENV=()
 
 GS_PASS=0; GS_FAIL=0; GS_WARN=0
+GS_MODE_GITHUB=""; GS_MODE_GITCODE=""; GS_MODE_ATOMGIT=""
+
+gs_host_mode() {
+    case "$1" in
+        github)  printf '%s' "${GS_MODE_GITHUB:-fallback}" ;;
+        gitcode) printf '%s' "${GS_MODE_GITCODE:-fallback}" ;;
+        atomgit) printf '%s' "${GS_MODE_ATOMGIT:-fallback}" ;;
+        *)       printf '%s' "fallback" ;;
+    esac
+}
+
+gs_set_host_mode() {
+    case "$1" in
+        github)  GS_MODE_GITHUB="$2" ;;
+        gitcode) GS_MODE_GITCODE="$2" ;;
+        atomgit) GS_MODE_ATOMGIT="$2" ;;
+    esac
+}
 
 gs_repo_for_host() {
     case "$1" in
@@ -1626,11 +1648,18 @@ gs_http() {  # gs_http <timeout> <attempts> <hdr> <body> <url> [curl args...] �
     printf '%s' "$code"
 }
 
-gs_policy_check() {  # 0=gitSmart 生效；2=非 gitSmart（SKIP）；1=探测全部异常（FAIL）
+gs_policy_check() {  # 0=gitSmart 生效；2=非 gitSmart（SKIP）；1=策略/模式异常（FAIL）
     # 注意：GitHub 的 info/refs 不接受额外 query（?service=git-upload-pack&x=1 → 404），
     # 因此策略探测用原样 URL，只靠请求头 Cache-Control: no-cache（gs_http 自带）规避旧缓存；
     # git 端点在 fallback 配置里已显式 cache deny，不落盘。
-    local host repo url hdr body code fbh loc any_2xx=0 saw_gitcdn_302=0 detail=""
+    # 按 host 自适应（2026-12-31 gy-006 hybrid：gitSmart.gitcode=true + gitSmart.github=false +
+    # urlRewrite.gitCdn=true）：gitcode/atomgit 必须 fallback（200 + X-Fallback-Proxy: 1 + 无 Location）；
+    # github 允许 fallback（200 + X-Fallback-Proxy: 1）或 gitCdn 302（301/302/303/307/308 +
+    # Location 命中 git-cdn/git-cdn-gitcode，且无 fallback 头）。github 裸直连（既无 fallback 也非
+    # git-cdn 302）在 gitSmart 生效集群判红；全部 host 无 fallback 时按非 gitSmart/旧 gitCdn 302
+    # 处理为 SKIP（exit 2），保持旧行为。
+    local host repo url hdr body code fbh loc mode any_2xx=0 saw_gitcdn_302=0 any_fallback=0 detail="" bad=0
+    GS_MODE_GITHUB=""; GS_MODE_GITCODE=""; GS_MODE_ATOMGIT=""
     for host in $GS_HOSTS; do
         repo=$(gs_repo_for_host "$host") || { echo "✗ 未知 GIT_SMART_HOSTS 项: $host"; return 1; }
         url="${repo%/}/info/refs?service=git-upload-pack"
@@ -1638,41 +1667,102 @@ gs_policy_check() {  # 0=gitSmart 生效；2=非 gitSmart（SKIP）；1=探测�
         code=$(gs_http "$GS_HTTP_TIMEOUT" 3 "$hdr" "$body" "$url" -H 'Accept: application/x-git-upload-pack-advertisement')
         fbh=$(gs_hdr_fallback "$hdr")
         loc=$(gs_hdr_location "$hdr")
-        detail="${detail}    - $host GET=$code fb=$fbh location=${loc:-无} url=$url
+        mode="other"
+        if [ "$code" = "200" ] && gs_hdr_has_fallback "$hdr"; then
+            mode="fallback"; any_fallback=1
+        elif { [ "$code" = "301" ] || [ "$code" = "302" ] || [ "$code" = "303" ] || [ "$code" = "307" ] || [ "$code" = "308" ]; } \
+            && printf '%s' "$loc" | grep -qiE 'git-cdn|git_cdn' && ! gs_hdr_has_fallback "$hdr"; then
+            mode="gitcdn302"; saw_gitcdn_302=1
+        fi
+        gs_set_host_mode "$host" "$mode"
+        detail="${detail}    - $host mode=$mode GET=$code fb=$fbh location=${loc:-无} url=$url
 "
         case "$code" in 2??) any_2xx=1 ;; esac
-        case "$code" in
-            301|302|303|307|308)
-                case "$loc" in *git-cdn*|*git_cdn*) saw_gitcdn_302=1 ;; esac ;;
-        esac
-        if [ "$code" = "200" ] && gs_hdr_has_fallback "$hdr"; then
-            echo "--- gitSmart 策略探测：fallback 生效（$host GET=$code，X-Fallback-Proxy: $fbh）---"
-            GS_POLICY_HOST="$host"
-            return 0
+    done
+    if [ "$any_fallback" -eq 0 ]; then
+        echo "策略探测明细："
+        printf '%s' "$detail"
+        if [ "$saw_gitcdn_302" = 1 ]; then
+            echo "⏭️ 当前集群未启用 gitSmart fallback（仅 gitCdn 302 / 非 gitSmart）：整阶段 SKIP（exit 2）"
+            return 2
         fi
+        if [ "$any_2xx" = 1 ]; then
+            echo "⏭️ 三 host upload-pack 均无 X-Fallback-Proxy: 1（非 gitSmart 集群）：整阶段 SKIP（exit 2）"
+            return 2
+        fi
+        echo "✗ gitSmart 策略探测失败：三 host 均非 2xx 且无 fallback 头（fallback peer / nginx sidecar / git-cdn 链路异常？）"
+        return 1
+    fi
+    for host in $GS_HOSTS; do
+        mode=$(gs_host_mode "$host")
+        case "$host" in
+            gitcode|atomgit)
+                if [ "$mode" != "fallback" ]; then
+                    echo "✗ $host upload-pack 必须走 fallback（200 + X-Fallback-Proxy: 1 + 无 Location），实际 mode=$mode"
+                    bad=1
+                fi ;;
+            github)
+                if [ "$mode" != "fallback" ] && [ "$mode" != "gitcdn302" ]; then
+                    echo "✗ github upload-pack 既非 fallback（200+X-Fallback-Proxy: 1）也非 gitCdn 302（Location 命中 git-cdn）：mode=$mode"
+                    bad=1
+                fi ;;
+        esac
     done
     echo "策略探测明细："
     printf '%s' "$detail"
-    if [ "$saw_gitcdn_302" = 1 ]; then
-        echo "⏭️ 当前集群仍是旧 gitCdn 302 模式（未启用 fallbackProxy.gitSmart / chart < 0.1.48）：整阶段 SKIP（exit 2）"
-        return 2
+    if [ "$bad" -ne 0 ]; then
+        echo "✗ gitSmart 策略探测失败：host 模式不符合预期（gitcode/atomgit 必须 fallback；github 允许 fallback 或 gitCdn 302）"
+        return 1
     fi
-    if [ "$any_2xx" = 1 ]; then
-        echo "⏭️ 三 host upload-pack 均无 X-Fallback-Proxy: 1（非 gitSmart 集群）：整阶段 SKIP（exit 2）"
-        return 2
-    fi
-    echo "✗ gitSmart 策略探测失败：三 host 均非 2xx 且无 fallback 头（fallback peer / nginx sidecar / git-cdn 链路异常？）"
-    return 1
+    echo "--- gitSmart 策略探测：github=${GS_MODE_GITHUB:-n/a} gitcode=${GS_MODE_GITCODE:-n/a} atomgit=${GS_MODE_ATOMGIT:-n/a}（fallback=200+X-Fallback-Proxy；gitcdn302=3xx→git-cdn）---"
+    GS_POLICY_HOST=""
+    for host in $GS_HOSTS; do
+        if [ "$(gs_host_mode "$host")" = "fallback" ]; then GS_POLICY_HOST="$host"; break; fi
+    done
+    return 0
 }
 
 gs_check_upload_pack() {  # <host> <repo>；返回 0=PASS 1=FAIL 2=WARN（host 不可达）
-    local host="$1" repo="$2" url hdr body code fbh loc cs ctype
+    local host="$1" repo="$2" url hdr body code fbh loc cs ctype mode
     url="${repo%/}/info/refs?service=git-upload-pack"
     hdr="$GS_DIR/upload-pack-$host.hdr"; body="$GS_DIR/upload-pack-$host.body"
     code=$(gs_http "$GS_HTTP_TIMEOUT" 3 "$hdr" "$body" "$url" -H 'Accept: application/x-git-upload-pack-advertisement')
     fbh=$(gs_hdr_fallback "$hdr"); loc=$(gs_hdr_location "$hdr")
     cs=$(gs_hdr_cache_status "$hdr")
     ctype=$(sed -n 's/^[Cc]ontent-[Tt]ype: *//p' "$hdr" 2>/dev/null | tr -d '\r' | head -1)
+    mode=$(gs_host_mode "$host")
+    # github 的 gitCdn 302 合法模式（gy-006 hybrid：gitSmart.github=false + urlRewrite.gitCdn=true）：
+    # 初始 GET 301/302/303/307/308，Location 必须命中集群 git-cdn/git-cdn-gitcode，且无 fallback 头；
+    # 不要求响应体为 git 广告（客户端会跟随 Location）。
+    if [ "$host" = "github" ] && [ "$mode" = "gitcdn302" ]; then
+        case "$code" in
+            301|302|303|307|308)
+                if gs_hdr_has_fallback "$hdr"; then
+                    GS_FAIL=$((GS_FAIL+1))
+                    echo "✗ github upload-pack GET=$code gitCdn 302 不应带 X-Fallback-Proxy: $fbh（fallback 与 302 互斥）location=${loc:-无} url=$url"
+                    return 1
+                fi
+                case "$loc" in
+                    *git-cdn*|*git_cdn*)
+                        GS_PASS=$((GS_PASS+1))
+                        echo "✓ github upload-pack GET=$code → git-cdn（gitCdn 302 模式；Location=$loc；无 fallback 头）url=$url"
+                        return 0 ;;
+                    *)
+                        GS_FAIL=$((GS_FAIL+1))
+                        echo "✗ github upload-pack GET=$code 但 Location 未命中 git-cdn（Location=${loc:-无}）url=$url"
+                        return 1 ;;
+                esac ;;
+            000|502|503|504)
+                GS_WARN=$((GS_WARN+1))
+                echo "⚠️ github upload-pack GET=$code（gitCdn/上游不可达，WARN）fb=$fbh location=${loc:-无} url=$url"
+                return 2 ;;
+            *)
+                GS_FAIL=$((GS_FAIL+1))
+                echo "✗ github upload-pack GET=$code 期望=302→git-cdn（gitCdn 302 模式；禁止裸直连）fb=$fbh location=${loc:-无} url=$url"
+                return 1 ;;
+        esac
+    fi
+    # fallback 模式（gitcode/atomgit 必须；github 在 gitSmart.github=true 时）
     case "$code" in
         200) ;;
         000|502|503|504)
@@ -1681,7 +1771,7 @@ gs_check_upload_pack() {  # <host> <repo>；返回 0=PASS 1=FAIL 2=WARN（host �
             return 2 ;;
         *)
             GS_FAIL=$((GS_FAIL+1))
-            echo "✗ $host upload-pack GET=$code 期望=200（fallback 应直接 200，禁止 3xx）fb=$fbh location=${loc:-无} url=$url"
+            echo "✗ $host upload-pack GET=$code 期望=200（fallback 应直接 200，禁止 3xx；mode=$mode）fb=$fbh location=${loc:-无} url=$url"
             return 1 ;;
     esac
     if ! gs_hdr_has_fallback "$hdr"; then
@@ -1691,7 +1781,7 @@ gs_check_upload_pack() {  # <host> <repo>；返回 0=PASS 1=FAIL 2=WARN（host �
     fi
     if [ -n "$loc" ]; then
         GS_FAIL=$((GS_FAIL+1))
-        echo "✗ $host upload-pack GET=200 不应有 Location（旧 gitCdn 302 残留/重定向）: $loc url=$url"
+        echo "✗ $host upload-pack GET=200 不应有 Location（fallback 模式不应有 302）: $loc url=$url"
         return 1
     fi
     if ! grep -aq '# service=git-upload-pack' "$body" 2>/dev/null; then
@@ -1790,8 +1880,9 @@ gs_prepare_runner_gitconfig() {  # 运行时从 runner 真实全局 gitconfig �
     return 0
 }
 
-gs_check_git_client() {  # <host> <repo>：使用真实 runner gitconfig（运行时已移除 git-cdn insteadOf）；ls-remote + 浅克隆（POST），trace 取证 fallback 头
-    local host="$1" repo="$2" trace out rc head_sha origin n_fb cdir clog lazy_file lazy_trace lazy_blob lazy_rc lazy_size
+gs_check_git_client() {  # <host> <repo>：真实 runner gitconfig（已移除 git-cdn insteadOf）；按 host 模式断言 ls-remote/浅克隆/lazy（github 允许 gitCdn 302；gitcode/atomgit 要求 fallback）
+    local host="$1" repo="$2" trace out rc head_sha origin n_fb cdir clog lazy_file lazy_trace lazy_blob lazy_rc lazy_size mode
+    mode=$(gs_host_mode "$host")
     trace="$GS_DIR/ls-remote-$host.trace"; out="$GS_DIR/ls-remote-$host.out"
     rc=0
     git_to "$GS_LS_TIMEOUT" env GIT_TERMINAL_PROMPT=0 GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
@@ -1802,19 +1893,29 @@ gs_check_git_client() {  # <host> <repo>：使用真实 runner gitconfig（运�
         tail -n 4 "$trace" 2>/dev/null | sed 's/^/    /'
         return 1
     fi
-    if ! grep -aiq 'x-fallback-proxy: *1' "$trace" 2>/dev/null; then
-        GS_FAIL=$((GS_FAIL+1))
-        echo "✗ $host git ls-remote 成功但 trace 未见 X-Fallback-Proxy: 1（未走 fallback？）"
-        return 1
-    fi
-    if grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null; then
-        GS_FAIL=$((GS_FAIL+1))
-        echo "✗ $host git ls-remote trace 出现 git-cdn Location（旧 302 仍在）"
-        return 1
-    fi
     n_fb=$(grep -aic 'x-fallback-proxy: *1' "$trace" 2>/dev/null || true); [ -n "$n_fb" ] || n_fb=0
-    GS_PASS=$((GS_PASS+1))
-    echo "✓ $host git ls-remote 成功（refs=$(wc -l < "$out" | tr -d ' ') 条；trace X-Fallback-Proxy 命中 ${n_fb} 次）"
+    if [ "$host" = "github" ] && [ "$mode" = "gitcdn302" ]; then
+        if ! grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null && ! grep -aiq 'redirecting to .*git-cdn' "$trace" 2>/dev/null; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ github git ls-remote 成功但 trace 未见 git-cdn 302/Location（gitCdn 302 模式；X-Fallback-Proxy 命中 ${n_fb} 次）"
+            return 1
+        fi
+        GS_PASS=$((GS_PASS+1))
+        echo "✓ github git ls-remote 成功（refs=$(wc -l < "$out" | tr -d ' ') 条；gitCdn 302→git-cdn，trace Location 命中；X-Fallback-Proxy 命中 ${n_fb} 次）"
+    else
+        if ! grep -aiq 'x-fallback-proxy: *1' "$trace" 2>/dev/null; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ $host git ls-remote 成功但 trace 未见 X-Fallback-Proxy: 1（未走 fallback？）"
+            return 1
+        fi
+        if grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ $host git ls-remote trace 出现 git-cdn Location（fallback 模式不应有 302）"
+            return 1
+        fi
+        GS_PASS=$((GS_PASS+1))
+        echo "✓ $host git ls-remote 成功（refs=$(wc -l < "$out" | tr -d ' ') 条；trace X-Fallback-Proxy 命中 ${n_fb} 次）"
+    fi
 
     cdir="$GS_DIR/clone-$host"; trace="$GS_DIR/clone-$host.trace"; clog="$GS_DIR/clone-$host.log"
     rm -rf "$cdir"
@@ -1845,18 +1946,28 @@ gs_check_git_client() {  # <host> <repo>：使用真实 runner gitconfig（运�
         return 1
     fi
     n_fb=$(grep -aic 'x-fallback-proxy: *1' "$trace" 2>/dev/null || true); [ -n "$n_fb" ] || n_fb=0
-    if [ "$n_fb" -lt 2 ]; then
-        GS_FAIL=$((GS_FAIL+1))
-        echo "✗ $host 浅克隆 trace X-Fallback-Proxy 命中 ${n_fb} 次（期望 ≥2：GET info/refs + POST git-upload-pack）"
-        return 1
+    if [ "$host" = "github" ] && [ "$mode" = "gitcdn302" ]; then
+        if ! grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null && ! grep -aiq 'redirecting to .*git-cdn' "$trace" 2>/dev/null; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ github 浅克隆 trace 未见 git-cdn 302/Location（gitCdn 302 模式；POST 已见）"
+            return 1
+        fi
+        GS_PASS=$((GS_PASS+1))
+        echo "✓ github 浅克隆成功（HEAD=${head_sha:0:12} origin=$origin；gitCdn 302→git-cdn，trace Location 命中且含 POST git-upload-pack；X-Fallback-Proxy 命中 ${n_fb} 次）"
+    else
+        if [ "$n_fb" -lt 2 ]; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ $host 浅克隆 trace X-Fallback-Proxy 命中 ${n_fb} 次（期望 ≥2：GET info/refs + POST git-upload-pack）"
+            return 1
+        fi
+        if grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ $host 浅克隆 trace 出现 git-cdn Location（fallback 模式不应有 302）"
+            return 1
+        fi
+        GS_PASS=$((GS_PASS+1))
+        echo "✓ $host 浅克隆成功（HEAD=${head_sha:0:12} origin=$origin；POST git-upload-pack 经 fallback，X-Fallback-Proxy 命中 ${n_fb} 次）"
     fi
-    if grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null; then
-        GS_FAIL=$((GS_FAIL+1))
-        echo "✗ $host 浅克隆 trace 出现 git-cdn Location（旧 302 仍在）"
-        return 1
-    fi
-    GS_PASS=$((GS_PASS+1))
-    echo "✓ $host 浅克隆成功（HEAD=${head_sha:0:12} origin=$origin；POST git-upload-pack 经 fallback，X-Fallback-Proxy 命中 ${n_fb} 次）"
     # B1. partial clone lazy 对象获取（2026-12-30 增补）：blob:none clone 后选 README（或首个文件）
     # 单文件 show，触发 promisor lazy fetch；断言 rc=0、trace 命中 X-Fallback-Proxy 且含 POST
     # git-upload-pack（不拉全库大 blob；lazy 请求未走 fallback / 直连 origin 均判红）。
@@ -1879,30 +1990,41 @@ gs_check_git_client() {  # <host> <repo>：使用真实 runner gitconfig（运�
     fi
     if ! grep -aq 'POST /.*git-upload-pack' "$lazy_trace" 2>/dev/null; then
         GS_FAIL=$((GS_FAIL+1))
-        echo "✗ $host blob:none lazy 获取 trace 未见 POST /.*git-upload-pack（lazy 对象未经 fallback POST）"
-        return 1
-    fi
-    if ! grep -aiq 'x-fallback-proxy: *1' "$lazy_trace" 2>/dev/null; then
-        GS_FAIL=$((GS_FAIL+1))
-        echo "✗ $host blob:none lazy 获取 trace 未见 X-Fallback-Proxy: 1（lazy 请求未走 fallback）"
-        return 1
-    fi
-    if grep -aiq 'location: .*git-cdn' "$lazy_trace" 2>/dev/null; then
-        GS_FAIL=$((GS_FAIL+1))
-        echo "✗ $host blob:none lazy 获取 trace 出现 git-cdn Location（旧 302 仍在）"
+        echo "✗ $host blob:none lazy 获取 trace 未见 POST /.*git-upload-pack（lazy 对象未命中 POST 端点）"
         return 1
     fi
     n_fb=$(grep -aic 'x-fallback-proxy: *1' "$lazy_trace" 2>/dev/null || true); [ -n "$n_fb" ] || n_fb=0
     lazy_size=$(wc -c < "$lazy_blob" | tr -d ' ')
-    GS_PASS=$((GS_PASS+1))
-    echo "✓ $host lazy 对象获取成功（blob:none show HEAD:$lazy_file，${lazy_size}B；trace X-Fallback-Proxy 命中 ${n_fb} 次，含 POST git-upload-pack）"
+    if [ "$host" = "github" ] && [ "$mode" = "gitcdn302" ]; then
+        if ! grep -aiq 'location: .*git-cdn' "$lazy_trace" 2>/dev/null && ! grep -aiq 'redirecting to .*git-cdn' "$lazy_trace" 2>/dev/null; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ github blob:none lazy 获取 trace 未见 git-cdn 302/Location（gitCdn 302 模式；X-Fallback-Proxy 命中 ${n_fb} 次）"
+            return 1
+        fi
+        GS_PASS=$((GS_PASS+1))
+        echo "✓ github lazy 对象获取成功（blob:none show HEAD:$lazy_file，${lazy_size}B；gitCdn 302→git-cdn，trace Location 命中且含 POST git-upload-pack；X-Fallback-Proxy 命中 ${n_fb} 次）"
+    else
+        if ! grep -aiq 'x-fallback-proxy: *1' "$lazy_trace" 2>/dev/null; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ $host blob:none lazy 获取 trace 未见 X-Fallback-Proxy: 1（lazy 请求未走 fallback）"
+            return 1
+        fi
+        if grep -aiq 'location: .*git-cdn' "$lazy_trace" 2>/dev/null; then
+            GS_FAIL=$((GS_FAIL+1))
+            echo "✗ $host blob:none lazy 获取 trace 出现 git-cdn Location（fallback 模式不应有 302）"
+            return 1
+        fi
+        GS_PASS=$((GS_PASS+1))
+        echo "✓ $host lazy 对象获取成功（blob:none show HEAD:$lazy_file，${lazy_size}B；trace X-Fallback-Proxy 命中 ${n_fb} 次，含 POST git-upload-pack）"
+    fi
     return 0
 }
 
-gs_check_tree_zero() {  # 可选：github --filter=tree:0 clone → 单文件 show（lazy 树+blob）；失败/超时记 WARN，成功计 PASS
+gs_check_tree_zero() {  # 可选：github --filter=tree:0 clone → 单文件 show（lazy 树+blob）；按 github 模式断言（gitCdn 302 或 fallback）；失败/超时记 WARN，成功计 PASS
     local repo="$GS_GITHUB_REPO" cdir="$GS_DIR/clone-tree0" trace="$GS_DIR/clone-tree0.trace"
-    local clog="$GS_DIR/clone-tree0.log" blob="$GS_DIR/clone-tree0.blob" rc=0 n_fb
-    echo "--- B2. 可选：github --filter=tree:0 clone → 单文件 lazy show（失败/超时记 WARN）---"
+    local clog="$GS_DIR/clone-tree0.log" blob="$GS_DIR/clone-tree0.blob" rc=0 n_fb mode
+    mode=$(gs_host_mode github)
+    echo "--- B2. 可选：github --filter=tree:0 clone → 单文件 lazy show（gitCdn 302 或 fallback；失败/超时记 WARN）---"
     rm -rf "$cdir"
     git_to "$GS_CLONE_TIMEOUT" env GIT_TERMINAL_PROMPT=0 GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 GIT_TRACE_REDACT=1 \
         git clone -q --depth 1 --filter=tree:0 --no-checkout "$repo" "$cdir" > "$clog" 2> "$trace" || rc=$?
@@ -1921,6 +2043,19 @@ gs_check_tree_zero() {  # 可选：github --filter=tree:0 clone → 单文件 sh
         tail -n 3 "$trace" 2>/dev/null | sed 's/^/    /'
         return 0
     fi
+    n_fb=$(grep -aic 'x-fallback-proxy: *1' "$trace" 2>/dev/null || true); [ -n "$n_fb" ] || n_fb=0
+    if [ "$mode" = "gitcdn302" ]; then
+        if ! grep -aq 'POST /.*git-upload-pack' "$trace" 2>/dev/null \
+            || { ! grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null && ! grep -aiq 'redirecting to .*git-cdn' "$trace" 2>/dev/null; }; then
+            GS_WARN=$((GS_WARN+1))
+            echo "⚠️ github tree:0 lazy show trace 未满足 gitCdn 302+POST（可选检查 WARN）"
+            tail -n 3 "$trace" 2>/dev/null | sed 's/^/    /'
+            return 0
+        fi
+        GS_PASS=$((GS_PASS+1))
+        echo "✓ github tree:0 clone → show HEAD:README.md 成功（$(wc -c < "$blob" | tr -d ' ')B；gitCdn 302→git-cdn，trace Location 命中且含 POST git-upload-pack；X-Fallback-Proxy 命中 ${n_fb} 次）"
+        return 0
+    fi
     if ! grep -aq 'POST /.*git-upload-pack' "$trace" 2>/dev/null || ! grep -aiq 'x-fallback-proxy: *1' "$trace" 2>/dev/null \
         || grep -aiq 'location: .*git-cdn' "$trace" 2>/dev/null; then
         GS_WARN=$((GS_WARN+1))
@@ -1928,15 +2063,55 @@ gs_check_tree_zero() {  # 可选：github --filter=tree:0 clone → 单文件 sh
         tail -n 3 "$trace" 2>/dev/null | sed 's/^/    /'
         return 0
     fi
-    n_fb=$(grep -aic 'x-fallback-proxy: *1' "$trace" 2>/dev/null || true); [ -n "$n_fb" ] || n_fb=0
     GS_PASS=$((GS_PASS+1))
     echo "✓ github tree:0 clone → show HEAD:README.md 成功（$(wc -c < "$blob" | tr -d ' ')B；trace X-Fallback-Proxy 命中 ${n_fb} 次且含 POST git-upload-pack）"
     return 0
 }
 
-gs_check_authorization() {  # github.token 有效/无效对照 + token URL 客户端 smoke（不输出 token）
-    local url="${GS_GITHUB_REPO%/}/info/refs?service=git-upload-pack"
-    local hdr="$GS_DIR/auth-valid.hdr" body="$GS_DIR/auth-valid.body" code fbh loc auth
+gs_check_authorization() {  # 按 github 模式：gitCdn 302 时测 gitcode/atomgit fallback+无效凭据；fallback 时保留 github.token 有效/无效对照（不输出 token）
+    local mode url hdr body code fbh loc auth host repo path tok_out rc
+    mode=$(gs_host_mode github)
+    if [ "$mode" = "gitcdn302" ] || ! printf ' %s ' "$GS_HOSTS" | grep -q ' github '; then
+        echo "--- C. Authorization/fallback 探测：github=gitCdn 302（跨域 302 丢失 Authorization，旧行为；跳过 github fallback 对照）；gitcode/atomgit 用无效凭据对照 fallback 头（匿名 200+fallback 已在 A 覆盖）---"
+        for host in gitcode atomgit; do
+            case " $GS_HOSTS " in *" $host "*) ;; *) continue ;; esac
+            repo=$(gs_repo_for_host "$host") || continue
+            url="${repo%/}/info/refs?service=git-upload-pack"
+            hdr="$GS_DIR/auth-$host-invalid.hdr"; body="$GS_DIR/auth-$host-invalid.body"
+            auth=$(gs_b64 "x-access-token:invalid-token-$(date +%s)-${RANDOM:-0}")
+            code=$(gs_http "$GS_HTTP_TIMEOUT" 3 "$hdr" "$body" "$url" \
+                -H 'Accept: application/x-git-upload-pack-advertisement' \
+                -H "Authorization: Basic $auth")
+            fbh=$(gs_hdr_fallback "$hdr"); loc=$(gs_hdr_location "$hdr")
+            if gs_hdr_has_fallback "$hdr" && [ -z "$loc" ]; then
+                case "$code" in
+                    200)
+                        if grep -aq '# service=git-upload-pack' "$body" 2>/dev/null; then
+                            GS_PASS=$((GS_PASS+1))
+                            echo "✓ $host Authorization(invalid) GET=200 fb=$fbh location=无（公开仓忽略无效凭据；请求经 fallback，token 不落日志）"
+                        else
+                            GS_FAIL=$((GS_FAIL+1))
+                            echo "✗ $host Authorization(invalid) GET=200 但响应体不是 git-upload-pack 广告 fb=$fbh"
+                        fi ;;
+                    401|403)
+                        GS_PASS=$((GS_PASS+1))
+                        echo "✓ $host Authorization(invalid) GET=$code fb=$fbh location=无（无效凭据被上游拒绝，仍经 fallback）" ;;
+                    000|502|503|504)
+                        GS_WARN=$((GS_WARN+1))
+                        echo "⚠️ $host Authorization(invalid) GET=$code（fallback/cdn 上游不可达，WARN）fb=$fbh" ;;
+                    *)
+                        GS_FAIL=$((GS_FAIL+1))
+                        echo "✗ $host Authorization(invalid) GET=$code 期望 200/401/403 + fallback 头 fb=$fbh location=${loc:-无}" ;;
+                esac
+            else
+                GS_FAIL=$((GS_FAIL+1))
+                echo "✗ $host Authorization(invalid) GET=$code 未满足 fallback 头+无 Location（fb=$fbh location=${loc:-无}）← gitcode/atomgit 必须走 fallback"
+            fi
+        done
+        return 0
+    fi
+    url="${GS_GITHUB_REPO%/}/info/refs?service=git-upload-pack"
+    hdr="$GS_DIR/auth-valid.hdr"; body="$GS_DIR/auth-valid.body"
     if [ -z "${TEST_GITHUB_TOKEN:-}" ]; then
         GS_WARN=$((GS_WARN+1))
         echo "⚠️ TEST_GITHUB_TOKEN 未注入（workflow 未传 github.token），跳过 Authorization 实测（WARN）"
@@ -1975,13 +2150,12 @@ gs_check_authorization() {  # github.token 有效/无效对照 + token URL 客�
         GS_FAIL=$((GS_FAIL+1))
         echo "✗ github Authorization(invalid) GET=$code 期望=401 fb=$fbh location=${loc:-无}"
     fi
-    # D. real git client with token URL（不输出 URL/token；stderr 丢弃，避免任何 token 落盘）
-    local path tok_out rc=0
     case "$GS_GITHUB_REPO" in
         https://github.com/*) path="${GS_GITHUB_REPO#https://github.com/}" ;;
         *) echo "⚠️ GIT_SMART_GITHUB_REPO 不是 github.com，跳过 token URL 客户端检查"; GS_WARN=$((GS_WARN+1)); return 0 ;;
     esac
     tok_out="$GS_DIR/token-ls.out"
+    rc=0
     git_to "$GS_LS_TIMEOUT" env GIT_TERMINAL_PROMPT=0 git ls-remote --heads \
         "https://x-access-token:${TEST_GITHUB_TOKEN}@github.com/${path}" \
         > "$tok_out" 2>/dev/null || rc=$?
@@ -2110,7 +2284,7 @@ git-smart-paths() {
     gs_policy_check || return $?
     gs_prepare_runner_gitconfig || return $?
 
-    echo "--- A. 三 host upload-pack GET：200 + X-Fallback-Proxy: 1 + 无 302/Location + git 广告 ---"
+    echo "--- A. 三 host upload-pack GET：gitcode/atomgit=fallback 200+X-Fallback-Proxy+无 Location；github=fallback 200 或 gitCdn 302→git-cdn（按策略探测）---"
     local host repo rc
     for host in $GS_HOSTS; do
         repo=$(gs_repo_for_host "$host") || { echo "✗ 未知 host $host"; GS_FAIL=$((GS_FAIL+1)); continue; }
@@ -2119,7 +2293,7 @@ git-smart-paths() {
         [ "$rc" -eq 2 ] && GS_WARN_HOSTS="${GS_WARN_HOSTS}${host} "
     done
 
-    echo "--- B. 真实 git 客户端经代理：ls-remote + 浅克隆（POST git-upload-pack，剥掉 insteadOf）---"
+    echo "--- B. 真实 git 客户端经代理：ls-remote + 浅克隆 + partial clone lazy（github 允许 gitCdn 302 重定向；gitcode/atomgit 要求 fallback 头+POST；剥掉 insteadOf）---"
     for host in $GS_HOSTS; do
         case "$GS_WARN_HOSTS" in
             *" $host "*) echo "⚠️ $host 正向 GET 不可达（WARN），跳过该 host 的 git 客户端检查"; continue ;;
@@ -2147,7 +2321,7 @@ git-smart-bounds() {
     GS_PASS=0; GS_FAIL=0; GS_WARN=0
     gs_policy_check || return $?
 
-    echo "--- D. 负向：push（receive-pack）/ LFS 不得走 fallback、不得 302 到 git-cdn（直连异常记 WARN）---"
+    echo "--- D. 负向：push（receive-pack）/ LFS 不得走 fallback、不得 302 到 git-cdn（直连异常记 WARN；github upload-pack 302 属合法 gitCdn 路径，不在本段）---"
     local host repo lfs_body
     lfs_body='{"operation":"download","transfers":["basic"],"objects":[{"oid":"0000000000000000000000000000000000000000","size":1}]}'
     for host in $GS_HOSTS; do
