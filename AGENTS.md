@@ -222,7 +222,11 @@ ArgoCD 管理），测试不在脚本里用 `GIT_CONFIG_GLOBAL/SYSTEM=/dev/null`
 `GIT_SMART_GITCODE_TOKEN` 由 workflow 传 `secrets.CQ_GITCODE_TOKEN`（仅 env，脚本不打印、不落 artifact；
 临时 credential helper 读取 env，trace 只保留脱敏请求行/响应头）。hybrid（github=gitCdn 302）下 302 跨域
 丢失 Authorization（旧行为），不测 github fallback Authorization；改为 gitcode/atomgit 无效凭据（随机 Basic）
-验证 fallback 头+无 Location（200/401/403 计 pass，000/5xx WARN，不输出 token）。
+验证 fallback 头+无 Location（401 或 502 计 pass；502 因 git-cdn-gitcode 401 响应同时带 Content-Length 与
+Transfer-Encoding: chunked 被 nginx 判非法；200 判红=Authorization 被丢弃；000/503/504 WARN，不输出 token）。
+**git-cdn-gitcode 残留问题（gy-006 hybrid 实测，非本 PR 引入）**：无效 Authorization 时上游 401 响应同时带
+Content-Length 与 Transfer-Encoding: chunked，nginx 报 `upstream sent "Content-Length" and "Transfer-Encoding"
+headers at the same time` 回 502 + X-Fallback-Proxy: 1；匿名 200 正常；建议 git-cdn 侧修。
 curl 探头统一带 `User-Agent: git/2.43.0`：git-cdn 对非 git UA 返回 308 回上游，只有 git 客户端
 UA 才进入 git-cdn 缓存/回源逻辑（不跟随 3xx，直接断言 200/无 Location）。
 写操作实测前会先校验 `/user` 取 login（token/PRIVATE-TOKEN/bearer/query/private_token 五形态探测），
@@ -236,7 +240,10 @@ paths pass=17、bounds pass=12、write pass=21 warn=1（含 gitcode release 守�
 可选 github tree:0；workflow token 可用，建仓/push/LFS/atomgit/分支删除通过，仅删仓 403 WARN）。
 **2026-12-31 起 gy-006 切换 hybrid（gitSmart.gitcode=true + github=false + gitCdn=true）**：W9 已按 host
 自适应（gitcode/atomgit 强制 fallback；github 允许 fallback 或 gitCdn 302；hybrid 下 Authorization 改测
-gitcode/atomgit 无效凭据 fallback）；实测结果待 gy-006 升级后回填（见 PR #59 body）。
+gitcode/atomgit 无效凭据 fallback）。hybrid 初测（run 52873209465，head 22e0280）：策略
+`github=gitcdn302 gitcode=fallback atomgit=fallback`；github 302→git-cdn 的 ls-remote/浅克隆/lazy/tree:0
+全通过（trace Location 命中、fallback=0）；gitcode/atomgit fallback clone/lazy 通过；bounds 12/0/0；无效
+Authorization 两 host 502+fallback（按 401/502 计 pass 复测结果见 PR #59 body）。
 
 **gitcode release 不受 fallback 影响（2026-12-30 实测）**：
 `https://gitcode.com/zhoucungen/gitcode-oauth/releases/download/v0.0.1/install.sh` 经 squid GET 302 →

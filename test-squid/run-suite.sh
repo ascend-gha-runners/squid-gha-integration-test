@@ -2085,23 +2085,21 @@ gs_check_authorization() {  # 按 github 模式：gitCdn 302 时测 gitcode/atom
             fbh=$(gs_hdr_fallback "$hdr"); loc=$(gs_hdr_location "$hdr")
             if gs_hdr_has_fallback "$hdr" && [ -z "$loc" ]; then
                 case "$code" in
-                    200)
-                        if grep -aq '# service=git-upload-pack' "$body" 2>/dev/null; then
-                            GS_PASS=$((GS_PASS+1))
-                            echo "✓ $host Authorization(invalid) GET=200 fb=$fbh location=无（公开仓忽略无效凭据；请求经 fallback，token 不落日志）"
-                        else
-                            GS_FAIL=$((GS_FAIL+1))
-                            echo "✗ $host Authorization(invalid) GET=200 但响应体不是 git-upload-pack 广告 fb=$fbh"
-                        fi ;;
-                    401|403)
+                    401)
                         GS_PASS=$((GS_PASS+1))
-                        echo "✓ $host Authorization(invalid) GET=$code fb=$fbh location=无（无效凭据被上游拒绝，仍经 fallback）" ;;
-                    000|502|503|504)
+                        echo "✓ $host Authorization(invalid) GET=401 fb=$fbh location=无（无效凭据被上游拒绝，仍经 fallback）" ;;
+                    502)
+                        GS_PASS=$((GS_PASS+1))
+                        echo "✓ $host Authorization(invalid) GET=502 fb=$fbh location=无（Authorization 已透传至 git-cdn-gitcode/上游；上游 401 响应同时带 Content-Length 与 Transfer-Encoding: chunked，nginx 判非法回 502；非 200 公开广告，证明 Authorization 未丢弃）" ;;
+                    200)
+                        GS_FAIL=$((GS_FAIL+1))
+                        echo "✗ $host Authorization(invalid) GET=200（公开仓广告；Authorization 被丢弃/未透传）fb=$fbh location=无" ;;
+                    000|503|504)
                         GS_WARN=$((GS_WARN+1))
                         echo "⚠️ $host Authorization(invalid) GET=$code（fallback/cdn 上游不可达，WARN）fb=$fbh" ;;
                     *)
                         GS_FAIL=$((GS_FAIL+1))
-                        echo "✗ $host Authorization(invalid) GET=$code 期望 200/401/403 + fallback 头 fb=$fbh location=${loc:-无}" ;;
+                        echo "✗ $host Authorization(invalid) GET=$code 期望 401 或 502 + fallback 头 fb=$fbh location=${loc:-无}" ;;
                 esac
             else
                 GS_FAIL=$((GS_FAIL+1))
