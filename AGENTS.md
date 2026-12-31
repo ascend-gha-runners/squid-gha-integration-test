@@ -224,9 +224,11 @@ ArgoCD 管理），测试不在脚本里用 `GIT_CONFIG_GLOBAL/SYSTEM=/dev/null`
 丢失 Authorization（旧行为），不测 github fallback Authorization；改为 gitcode/atomgit 无效凭据（随机 Basic）
 验证 fallback 头+无 Location（401 或 502 计 pass；502 因 git-cdn-gitcode 401 响应同时带 Content-Length 与
 Transfer-Encoding: chunked 被 nginx 判非法；200 判红=Authorization 被丢弃；000/503/504 WARN，不输出 token）。
-**git-cdn-gitcode 残留问题（gy-006 hybrid 实测，非本 PR 引入）**：无效 Authorization 时上游 401 响应同时带
+**git-cdn-gitcode 502 bug（gy-006 hybrid 实测，非本 PR 引入；issue #83）**：无效 Authorization 时上游 401 响应同时带
 Content-Length 与 Transfer-Encoding: chunked，nginx 报 `upstream sent "Content-Length" and "Transfer-Encoding"
-headers at the same time` 回 502 + X-Fallback-Proxy: 1；匿名 200 正常；建议 git-cdn 侧修。
+headers at the same time` 回 502 + X-Fallback-Proxy: 1；匿名 200 正常；根因在 git-cdn `proxify_with_data` 错误路径
+未清 Content-Length/Transfer-Encoding；已建 https://github.com/opensourceways/git-cache-http-server/issues/83 ；
+修复后改严格 401。
 curl 探头统一带 `User-Agent: git/2.43.0`：git-cdn 对非 git UA 返回 308 回上游，只有 git 客户端
 UA 才进入 git-cdn 缓存/回源逻辑（不跟随 3xx，直接断言 200/无 Location）。
 写操作实测前会先校验 `/user` 取 login（token/PRIVATE-TOKEN/bearer/query/private_token 五形态探测），
@@ -243,7 +245,8 @@ paths pass=17、bounds pass=12、write pass=21 warn=1（含 gitcode release 守�
 gitcode/atomgit 无效凭据 fallback）。hybrid 初测（run 52873209465，head 22e0280）：策略
 `github=gitcdn302 gitcode=fallback atomgit=fallback`；github 302→git-cdn 的 ls-remote/浅克隆/lazy/tree:0
 全通过（trace Location 命中、fallback=0）；gitcode/atomgit fallback clone/lazy 通过；bounds 12/0/0；无效
-Authorization 两 host 502+fallback（按 401/502 计 pass 复测结果见 PR #59 body）。
+Authorization 两 host 502+fallback（22e0280 初测记 WARN；按 401/502 计 pass 后 run 52873884584 / head d183665：
+paths 16/0/0、bounds 12/0/0、write 21/0/1；当前 head 85a35f0 仅补 issue #83 引用）。
 
 **gitcode release 不受 fallback 影响（2026-12-30 实测）**：
 `https://gitcode.com/zhoucungen/gitcode-oauth/releases/download/v0.0.1/install.sh` 经 squid GET 302 →
@@ -349,7 +352,7 @@ git-cdn / gitcode-cdn 两个独立 workflow（`test-gitcdn.yaml`、`test-gitcode
 | `vllm 通信模拟` | ModelScope/HF 双通道模型下载 + OpenAI API 8 并发 SSE（自带 mock origin） |
 | `透明重写同构校验` | no-mirror tool-17 全量移植：13 条重写规则内容签名 + 负样本 + 回归守卫（runner 层 only）。规则13 `ck_git_rewrite`：GET 带 `User-Agent: git/2.43.0`，兼容旧 gitCdn 302→git-cdn（任意 policy）、gitSmart fallback 200 + `X-Fallback-Proxy: 1` + `# service=git-upload-pack` 广告、非 gitSmart 的 direct/gh-proxy 200；308、非 git-cdn 302、无 fallback 头且不属原规则的 200 均判红；W11（rust manifest/.toml.sha256）由 PR #62 另行处理 |
 | `fallbackProxy 回退代理` | W8（PR #3499 / chart 0.1.46）：fallback 输入 = PyTorch `/whl/cpu`、`/pytorch-wheels/`、`/pypi-packages/` 与 mirror.sjtu（+ 4-input 集群的 mirrors.huaweicloud pypi；**rust/crates 不在 fallback**，2026-12-29 移除）客户端路径（200/206 + `X-Fallback-Proxy: 1` + 内容/链接归一化 + helper 边界负向；A4 按第 4 input 自适探测）+ 上游 tier 可达性（已知 403/404/连接不可达记 WARN；rust/crates tier 仅作直连可达性参考）；非 fallback 策略 SKIP。单跑 `only=fallback` 或 `only=w8`（runner 层 only） |
-| `git smart fallback` | W9（PR #3638 / chart 0.1.48）：按 host 自适应（当前 gy-006 等 6 集群 hybrid：`gitSmart.gitcode=true`、`gitSmart.github=false`、`urlRewrite.gitCdn=true`；旧 both-on 兼容）。gitcode/atomgit upload-pack 必须 fallback：200 + `X-Fallback-Proxy: 1` + 无 Location；github 允许 fallback（200+fallback）或 gitCdn 302（301/302/303/307/308 + Location 命中 git-cdn/git-cdn-gitcode，无 fallback 头）；裸直连判红。真实 runner gitconfig（运行时移除三 host→git-cdn insteadOf，备份到 artifact）下 git ls-remote/浅克隆/partial clone lazy 按 host 模式断言（github gitCdn 302 允许/要求 Location+POST，不要求 fallback 头；gitcode/atomgit 要求 fallback+POST）；可选 github `--filter=tree:0`（成功 pass/失败 WARN）；Authorization：github fallback 模式 token 200/401，hybrid 改测 gitcode/atomgit 无效凭据 fallback；push（receive-pack）/LFS 直连 origin（无 fallback 头、无 git-cdn 302，直连异常 WARN）；raw/archive 非回归；gitcode release 直连 origin（无 fallback 头/无 git-cdn Location；允许 301/302/200/206，302 验 Location file-cdn/非 git-cdn，超时/5xx WARN）；`git-smart-write` 用 `CQ_GITCODE_TOKEN` 实测 GitCode 临时仓带凭据 push/LFS 上传/回读/分支删除/仓库清理（仅 workflow_dispatch，PR 事件 0，无 secret SKIP；2026-12-30 workflow token 可用：runs 52725622398/52738247615/52744087409 write pass=21 warn=1；push 后 git ls-remote 未即时可见时 API 200 确认并 WARN；repo DELETE 403 仅 WARN、不判 FAIL/不阻塞；遗留 4 个临时仓待人工清理；atomgit 同仓探测 WARN）；非 gitSmart 集群 SKIP。单跑 `only=git-smart` 或 `only=w9`（runner 层 only） |
+| `git smart fallback` | W9（PR #3638 / chart 0.1.48）：按 host 自适应（当前 gy-006 等 6 集群 hybrid：`gitSmart.gitcode=true`、`gitSmart.github=false`、`urlRewrite.gitCdn=true`；旧 both-on 兼容）。gitcode/atomgit upload-pack 必须 fallback：200 + `X-Fallback-Proxy: 1` + 无 Location；github 允许 fallback（200+fallback）或 gitCdn 302（301/302/303/307/308 + Location 命中 git-cdn/git-cdn-gitcode，无 fallback 头）；裸直连判红。真实 runner gitconfig（运行时移除三 host→git-cdn insteadOf，备份到 artifact）下 git ls-remote/浅克隆/partial clone lazy 按 host 模式断言（github gitCdn 302 允许/要求 Location+POST，不要求 fallback 头；gitcode/atomgit 要求 fallback+POST）；可选 github `--filter=tree:0`（成功 pass/失败 WARN）；Authorization：github fallback 模式 token 200/401，hybrid 改测 gitcode/atomgit 无效凭据 fallback（401 或 502+fallback 计 pass、200 判红；502 为 git-cdn-gitcode 响应头 bug，见 issue #83，修复后改严格 401）；push（receive-pack）/LFS 直连 origin（无 fallback 头、无 git-cdn 302，直连异常 WARN）；raw/archive 非回归；gitcode release 直连 origin（无 fallback 头/无 git-cdn Location；允许 301/302/200/206，302 验 Location file-cdn/非 git-cdn，超时/5xx WARN）；`git-smart-write` 用 `CQ_GITCODE_TOKEN` 实测 GitCode 临时仓带凭据 push/LFS 上传/回读/分支删除/仓库清理（仅 workflow_dispatch，PR 事件 0，无 secret SKIP；2026-12-30 workflow token 可用：runs 52725622398/52738247615/52744087409 write pass=21 warn=1；push 后 git ls-remote 未即时可见时 API 200 确认并 WARN；repo DELETE 403 仅 WARN、不判 FAIL/不阻塞；遗留 4 个临时仓待人工清理；atomgit 同仓探测 WARN）；非 gitSmart 集群 SKIP。单跑 `only=git-smart` 或 `only=w9`（runner 层 only） |
 | `上游通道健康` | gh-proxy 延迟预算（p50≤5s，A/B 对照）+ read_timeout 数据留档（R17，runner 层 only；Actions 构件通道已入 NO_PROXY 直连，不测不过 squid 的流量） |
 | `镜像构建网络模拟` | vllm-ascend Dockerfile.310p 外网面复刻（R18）：catlass 子模块（gitcode.com pinned commit）+ cmake 第三方压缩包（cann-src-third-party ×5 两遍拉取 sha256 比对）+ clone vllm 大 pack（clone 用 `GIT_CONFIG_GLOBAL/SYSTEM=/dev/null` 剥离客户端 insteadOf，避免容器层镜像直连 git-cdn 绕过 squid；先带 git UA 探针确认链路：旧 `302→git-cdn` 保留 clone stderr `redirecting to ...git-cdn` 断言；gitSmart fallback 200 要求 clone trace `X-Fallback-Proxy: 1` 且无 302 跳转；两者都不匹配即判红）+ OBS 静态资产（CANN `.run` Range/HEAD 带 Referer、CI 覆盖率 JSON/tar.gz 魔数、gitleaks ELF 执行、负样本 404） |
 | `no_proxy × CA 注入矩阵` | CA 形态取证（纯 squid CA vs bundle）+ no_proxy 生效性 + 排他/union/追加三语义工具的直连/MITM 双路径矩阵 + 新增直连域（云元数据端点、LLM 统计/API 域，PR #2194）是否真的绕开 squid（R19，独立脚本 no-proxy-ca-test.sh；TLS-FAIL 红、NO_PROXY-MISS 红、OTHER-ERR/SKIP 不判红） |

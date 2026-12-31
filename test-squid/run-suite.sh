@@ -2090,7 +2090,7 @@ gs_check_authorization() {  # 按 github 模式：gitCdn 302 时测 gitcode/atom
                         echo "✓ $host Authorization(invalid) GET=401 fb=$fbh location=无（无效凭据被上游拒绝，仍经 fallback）" ;;
                     502)
                         GS_PASS=$((GS_PASS+1))
-                        echo "✓ $host Authorization(invalid) GET=502 fb=$fbh location=无（Authorization 已透传至 git-cdn-gitcode/上游；上游 401 响应同时带 Content-Length 与 Transfer-Encoding: chunked，nginx 判非法回 502；非 200 公开广告，证明 Authorization 未丢弃）" ;;
+                        echo "✓ $host Authorization(invalid) GET=502 fb=$fbh location=无（Authorization 已透传至 git-cdn-gitcode/上游；上游 401 响应同时带 Content-Length 与 Transfer-Encoding: chunked，nginx 判非法回 502；非 200 公开广告，证明 Authorization 未丢弃；已知 bug：https://github.com/opensourceways/git-cache-http-server/issues/83 ，修复后改严格 401）" ;;
                     200)
                         GS_FAIL=$((GS_FAIL+1))
                         echo "✗ $host Authorization(invalid) GET=200（公开仓广告；Authorization 被丢弃/未透传）fb=$fbh location=无" ;;

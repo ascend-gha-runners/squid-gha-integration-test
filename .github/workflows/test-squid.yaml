@@ -399,7 +399,9 @@ jobs:
     # 无 git-cdn 302）；gitcode release 直连 origin；github upload-pack 302 属合法 gitCdn 路径。
     # 用例分三 phase：git-smart-paths（按 host 自适应 upload-pack + 真实 git ls-remote/浅克隆/partial clone lazy；
     # github 允许 fallback 或 gitCdn 302；gitcode/atomgit 必须 fallback；Authorization：gitcode/atomgit 无效凭据
-    # fallback 探测，github fallback 模式仍测 token 200/401）、git-smart-bounds（push/LFS 负向 + raw/archive/
+    # fallback 探测（401 或 502+fallback 计 pass、200 判红；502 为 git-cdn-gitcode 响应头 bug，见
+    # https://github.com/opensourceways/git-cache-http-server/issues/83 ，修复后改严格 401），github fallback 模式仍测 token 200/401）、
+    # git-smart-bounds（push/LFS 负向 + raw/archive/
     # gitcode release 非回归）、git-smart-write（GitCode 带凭据 push/LFS/分支删除/仓库清理；repo DELETE 403 仅 WARN）。
     # 非 gitSmart 集群（旧 gitCdn-only / 无 fallback 头）三 phase 均 exit 2 → run_timed 记 SKIP、job 绿。
     # 用 repository secret CQ_GITCODE_TOKEN 真实建临时仓做 GitCode 带凭据 push/LFS 上传/

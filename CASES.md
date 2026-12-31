@@ -382,7 +382,7 @@ git 的 phase（`git-smart-paths` / `git-smart-write`）开头调用 `gs_prepare
 | 真实 git 客户端（真实 runner gitconfig，phase 开头已运行时移除三 host→git-cdn insteadOf；不再用 `GIT_CONFIG_*= /dev/null`） | 每 host `git ls-remote --heads` 成功且 clone 成功、HEAD 可解析、origin 未被改写、trace 含 `POST /.../git-upload-pack`；gitcode/atomgit（fallback）：trace 命中 `x-fallback-proxy: 1`（clone 至少 2 次 GET+POST）且无 git-cdn Location；github gitCdn 302 模式：trace 命中 `Location: ...git-cdn`/重定向 + POST（不要求 fallback 头）；github fallback 模式同 fallback 断言 |
 | partial clone lazy 对象获取（三 host，2026-12-30 增补；2026-12-31 按 host 自适应） | `blob:none` clone 后用 `git ls-tree -r --name-only HEAD` 选单文件（优先 README），`git show HEAD:<file>` 触发 promisor lazy fetch（只拉单文件，不拉全库大 blob）；断言 rc=0、输出非空、含 `POST /.*git-upload-pack`；gitcode/atomgit（fallback）要求 `X-Fallback-Proxy: 1` 且无 git-cdn Location；github gitCdn 302 模式要求 git-cdn Location/重定向（不要求 fallback 头）；不满足判红（3 条 pass） |
 | 可选：github `--filter=tree:0` clone → 单文件 lazy show | `git clone --depth 1 --filter=tree:0 --no-checkout` 后 `git show HEAD:README.md`；成功且 trace 满足当前 github 模式（fallback：fallback 头+POST；gitCdn 302：Location 命中 git-cdn+POST）计 pass；失败/超时/断言不满足记 WARN（不判红） |
-| Authorization / fallback 鉴权探测（token 不落日志） | **github fallback 模式**（旧 both-on）：github upload-pack 带 `Authorization: Basic base64(x-access-token:<github.token>)`：有效 token → 200 + fallback 头 + git 广告；无效 token → **401** + fallback 头；另做 `git ls-remote x-access-token URL` smoke（rc=0）。**hybrid（github=gitCdn 302）**：跨域 302 丢失 Authorization（旧行为），不断言 github fallback Authorization；改为 gitcode/atomgit upload-pack 带无效凭据（随机 Basic）请求：必须有 `X-Fallback-Proxy: 1` + 无 Location，状态 **401 或 502** 计 pass（502 为 git-cdn-gitcode 透传 Authorization 后上游 401 响应同时带 Content-Length 与 Transfer-Encoding: chunked，nginx 判非法回 502；非 200 公开广告证明 Authorization 未丢弃）；**200 判红**（公开仓广告=Authorization 被丢弃）；000/503/504 记 WARN；token 不输出 |
+| Authorization / fallback 鉴权探测（token 不落日志） | **github fallback 模式**（旧 both-on）：github upload-pack 带 `Authorization: Basic base64(x-access-token:<github.token>)`：有效 token → 200 + fallback 头 + git 广告；无效 token → **401** + fallback 头；另做 `git ls-remote x-access-token URL` smoke（rc=0）。**hybrid（github=gitCdn 302）**：跨域 302 丢失 Authorization（旧行为），不断言 github fallback Authorization；改为 gitcode/atomgit upload-pack 带无效凭据（随机 Basic）请求：必须有 `X-Fallback-Proxy: 1` + 无 Location，状态 **401 或 502** 计 pass（502 为 git-cdn-gitcode 透传 Authorization 后上游 401 响应同时带 Content-Length 与 Transfer-Encoding: chunked，nginx 判非法回 502；非 200 公开广告证明 Authorization 未丢弃；已知 bug：https://github.com/opensourceways/git-cache-http-server/issues/83 ，修复后改严格 401）；**200 判红**（公开仓广告=Authorization 被丢弃）；000/503/504 记 WARN；token 不输出 |
 
 **D/E 负向/边界（`git-smart-bounds`）**：
 
@@ -472,7 +472,10 @@ gy-006 hybrid 配置（2026-12-31，`gitSmart.gitcode=true` + `gitSmart.github=f
   upload-pack GET=302 → `Location: http://git-cdn-service.git-cdn.svc.cluster.local:8000/...`（无 fallback 头）；
   github `git ls-remote`/浅克隆/lazy/tree:0 均通过（trace Location 命中、`X-Fallback-Proxy` 命中 0 次）；
   gitcode/atomgit fallback upload-pack/clone/lazy 通过；bounds pass=12 fail=0 warn=0（gitcode-release 302→file-cdn）；
-  auth 无效凭据两 host GET=502 fb=1（当时记 WARN；随后改为 401/502 计 pass 并复测，结果见 PR #59 body）。
+  auth 无效凭据两 host GET=502 fb=1（22e0280 初测记 WARN；按 401/502 计 pass 后复测：run 52873884584，
+  head d183665：paths pass=16 fail=0 warn=0、bounds pass=12 fail=0 warn=0、write pass=21 fail=0 warn=1；
+  当前 head 85a35f0 仅补 issue #83 引用；502 已知 bug 见 https://github.com/opensourceways/git-cache-http-server/issues/83 ，
+  修复后改严格 401）。
 
 历史记录：预升级（chart 0.1.46 rev 171）run 52529247557 正确识别旧 gitCdn 302 并两 phase SKIP；升级后
 首次 run 52529626402 三 host 均 308 + `X-Fallback-Proxy: 1`（git-cdn `redirect_browsers()` 对不带 git 的
@@ -495,11 +498,13 @@ curl 默认 UA 返回 308），补 `User-Agent: git/2.43.0` 后 run 52530064799 
 - Authorization 透传：github fallback 模式用公开仓「有效 token 200 vs 无效 token 401」对照；hybrid
   github gitCdn 302 模式因跨域 302 丢失 token（旧行为）不断言 github fallback Authorization，改测
   gitcode/atomgit 无效凭据 + fallback 头（401 或 502 计 pass；200 判红）；未用私有仓做 read 权限正反例；
-- **git-cdn-gitcode 401 响应头残留问题（gy-006 hybrid 实测，非本 PR 引入）**：gitcode/atomgit upload-pack
+- **git-cdn-gitcode 502 响应头 bug（gy-006 hybrid 实测，非本 PR 引入；issue #83）**：gitcode/atomgit upload-pack
   带无效 Authorization 时，git-cdn-gitcode 日志显示 Authorization 已透传（脱敏 Basic）、上游 gitcode 返回 401，
   但 401 响应同时带 `Content-Length` 与 `Transfer-Encoding: chunked`，nginx 报 `upstream sent "Content-Length"
   and "Transfer-Encoding" headers at the same time` 并回 **502 + X-Fallback-Proxy: 1**；匿名 200 正常。
-  W9 断言把 401/502 均视为 Authorization 已透传（关键是不能回 200 公开广告）；建议 git-cdn 侧修 401 响应长度语义；
+  根因在 git-cdn `proxify_with_data` 错误路径未清 `Content-Length`/`Transfer-Encoding`；已建 issue
+  https://github.com/opensourceways/git-cache-http-server/issues/83 。W9 当前把 401/502 均视为 Authorization
+  已透传（关键是不能回 200 公开广告）；待 git-cdn 修复后改为严格断言 401；
 - gy-006 runner insteadOf 清理随 PR #3638 尚未同步（ArgoCD 管理），测试在 job 运行时移除三
   host→git-cdn insteadOf（先备份到 artifact）模拟模板清理后的真实配置；未 patch 集群；
 - gy-006 的 fallbackProxy 故障注入（主链路失败回退）仍由 chart 单测覆盖，集成层不杀主链路；
